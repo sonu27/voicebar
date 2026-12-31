@@ -19,6 +19,55 @@ Repository-specific instructions for coding agents working on `VoiceBar`.
 - Run tests with `swift test` (Swift Testing, `Tests/VoiceBarDictateTests`). Add tests for pure logic you change.
 - Microphone capture, transcription, and paste injection are not covered by tests; verify them manually.
 
+## Release process
+1. **Tag only from `main`.** Fetch the latest branches and tags with `git fetch origin --tags`. Check out
+   `main` and confirm the working tree is clean, `HEAD` matches `origin/main`, and all intended commits are
+   included. If any check fails, stop before tagging.
+2. Review all commits since the previous stable release and run `swift test`. Create the `vX.Y.Z` tag
+   locally at the tested commit. Never use `-ci` or create release tags in CI.
+3. Before pushing, verify the tag resolves to the current GitHub `main` commit. Push only that tag to
+   `origin`. This triggers `.github/workflows/release-dmg.yml`, which publishes the release, DMG and checksum.
+4. Once the workflow succeeds, edit the generated GitHub release. **Use the exact tag as the title**
+   (for example, `v1.2.0`). Use the release notes template below for the body.
+5. Verify the published title, notes, comparison link, DMG and checksum. Confirm the remote tag resolves
+   to the tested commit on `main`.
+
+### Release notes template
+Write in British English. Open with one or two sentences about the most useful change. Don't repeat
+the title in the body. Keep the headings below in order, omit sections that don't apply and keep small
+patches short. Start each bullet with a bold label and explain the effect for the person dictating.
+Check product names, settings and upgrade steps against the version being released.
+
+Always finish with exactly one **Full Changelog** link using the current repository URL. Replace
+`PREVIOUS_TAG` and `NEW_TAG` with the previous stable tag and the new tag, including their `v` prefixes.
+Only the first release has no predecessor and uses `https://github.com/sonu27/voicebar/commits/v0.0.1`.
+
+```markdown
+[Briefly introduce the main change and why it matters.]
+
+### ✨ What's New
+
+- **[Feature].** [What you can do and how to try it.]
+
+### 🛠️ Improvements
+
+- **[Improvement].** [What works better now.]
+
+### 🐛 Bug Fixes
+
+- **[Issue].** [What went wrong and what happens now.]
+
+### 🔒 Privacy & Security
+
+- **[Data or permission].** [What stays on your Mac, what is shared or what you can control.]
+
+### 📦 Upgrading
+
+[Explain any required steps, compatibility changes or permissions to check.]
+
+**Full Changelog**: https://github.com/sonu27/voicebar/compare/PREVIOUS_TAG...NEW_TAG
+```
+
 ## Architecture Rules
 - Keep UI-facing state in `AppState` (`@Observable`, `@MainActor`). Dictation state is the single `DictationPhase` enum; do not reintroduce parallel booleans.
 - Preserve the existing orchestration pattern: `AppState` coordinates services (`AudioRecorderService`, `OpenAITranscriptionClient`, `TextInjector`, `HotkeyManager`, `SettingsStore`).
