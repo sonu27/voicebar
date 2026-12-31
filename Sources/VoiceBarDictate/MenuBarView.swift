@@ -208,8 +208,8 @@ private struct EngineSwitch: View {
         }
         .padding(2)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.segmentTrack))
-        .opacity(appState.canChangeModel ? 1 : 0.55)
-        .disabled(!appState.canChangeModel)
+        .opacity(appState.canChangeSettings ? 1 : 0.55)
+        .disabled(!appState.canChangeSettings)
     }
 
     private func segment(_ title: String, engine: TranscriptionModel, isAvailable: Bool) -> some View {

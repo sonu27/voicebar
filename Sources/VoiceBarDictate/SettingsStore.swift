@@ -9,7 +9,6 @@ final class SettingsStore {
         static let vocabularyLibrary = "settings.vocabularyLibrary"
         static let language = "settings.language"
         static let prompt = "settings.prompt"
-        static let startAtLogin = "settings.startAtLogin"
         static let hotkey = "settings.hotkey"
         static let hotkeyMode = "settings.hotkeyMode"
         static let accessibilityPromptShown = "state.accessibilityPromptShown"
@@ -141,15 +140,6 @@ final class SettingsStore {
         }
     }
 
-    var startAtLogin: Bool {
-        get {
-            defaults.bool(forKey: DefaultsKey.startAtLogin)
-        }
-        set {
-            defaults.set(newValue, forKey: DefaultsKey.startAtLogin)
-        }
-    }
-
     var hotkey: Hotkey {
         get {
             guard
@@ -213,21 +203,49 @@ final class SettingsStore {
     /// A missing draft entry means the field was never opened or access was denied.
     /// Only an explicitly cleared, previously loaded field can remove an item.
     func saveAPIKeys(_ edits: [TranscriptionModel: String]) throws {
-        for (model, value) in edits {
-            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let original = loadedKeys[model], original != trimmed else { continue }
-            let account: String
-            switch model {
-            case .gemini where !isUsingDotEnvGeminiKey: account = geminiKeyAccount
-            case .gptTranscribe where !isUsingDotEnvAPIKey: account = apiKeyAccount
-            default: continue
+        // Write OpenAI last so a failed save cannot pair a new key with the old endpoint.
+        let providers: [(TranscriptionModel, String, Bool)] = [
+            (.gemini, geminiKeyAccount, isUsingDotEnvGeminiKey),
+            (.gptTranscribe, apiKeyAccount, isUsingDotEnvAPIKey)
+        ]
+        var saved: [(TranscriptionModel, String, String)] = []
+        do {
+            for (model, account, overridden) in providers where !overridden {
+                guard let value = edits[model], let original = loadedKeys[model] else { continue }
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard original != trimmed else { continue }
+                try writeAPIKey(trimmed, for: model, account: account)
+                saved.append((model, account, original))
             }
-            if trimmed.isEmpty {
-                try keychain.delete(account: account)
-            } else {
-                try keychain.save(trimmed, account: account)
+        } catch {
+            for (model, account, original) in saved.reversed() {
+                do {
+                    try writeAPIKey(original, for: model, account: account)
+                } catch {
+                    throw APIKeySaveError.rollbackFailed(model)
+                }
             }
-            loadedKeys[model] = trimmed
+            throw error
+        }
+    }
+
+    private func writeAPIKey(_ value: String, for model: TranscriptionModel, account: String) throws {
+        if value.isEmpty {
+            try keychain.delete(account: account)
+        } else {
+            try keychain.save(value, account: account)
+        }
+        loadedKeys[model] = value
+    }
+
+    private enum APIKeySaveError: LocalizedError {
+        case rollbackFailed(TranscriptionModel)
+
+        var errorDescription: String? {
+            switch self {
+            case .rollbackFailed(let model):
+                return "Save failed and the \(model.shortName) API key change could not be undone. Check Keychain access and save again."
+            }
         }
     }
 

@@ -63,21 +63,14 @@ struct OpenAIRequestTests {
         #expect(dictionary["language"] == "en")
     }
 
-    @Test func multipartBodyContainsFieldsAndFileBytes() throws {
-        let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
+    @Test func multipartBodyContainsFieldsAndFileBytes() {
         let audioBytes = Data((0..<1_000).map { UInt8($0 % 256) })
-        try audioBytes.write(to: audioURL)
-        defer { try? FileManager.default.removeItem(at: audioURL) }
-
-        let bodyURL = try MultipartFormBody(
+        let body = OpenAITranscriptionClient.multipartBody(
             boundary: "B",
             fields: [("model", "gpt-transcribe")],
-            file: .init(fieldName: "file", fileURL: audioURL, contentType: "audio/m4a")
-        ).writeToTemporaryFile()
-        defer { try? FileManager.default.removeItem(at: bodyURL) }
-
-        let body = try Data(contentsOf: bodyURL)
-        let header = Data("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(audioURL.lastPathComponent)\"\r\nContent-Type: audio/m4a\r\n\r\n".utf8)
+            audio: audioBytes
+        )
+        let header = Data("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n".utf8)
         let footer = Data("\r\n--B--\r\n".utf8)
         #expect(body == header + audioBytes + footer)
     }
@@ -211,7 +204,7 @@ struct AudioPipelineTests {
 
     @Test func meterRemainsReadableWhileAudioHandlerIsBusy() throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-        let sink = try RecordingSink(inputFormat: format, fileURL: nil, buffersUntilHandlerAttached: false)
+        let sink = try RecordingSink(inputFormat: format, destination: .live)
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let done = DispatchSemaphore(value: 0)
@@ -253,26 +246,26 @@ struct AudioPipelineTests {
         #expect(frames > 15_000 && frames <= 16_000)
     }
 
-    @Test func sinkWritesPlayableM4A() throws {
+    @Test func sinkProducesPlayableCompressedM4AInMemory() throws {
         let input = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
-        defer { try? FileManager.default.removeItem(at: url) }
-
-        let sink = try RecordingSink(inputFormat: input, fileURL: url, buffersUntilHandlerAttached: false)
+        let sink = try RecordingSink(inputFormat: input, destination: .m4a)
         for _ in 0..<10 {
             sink.process(Self.sineBuffer(format: input, frames: 4_800))
         }
-        #expect(sink.finishFile() == url)
-
-        let file = try AVAudioFile(forReading: url)
-        #expect(file.fileFormat.sampleRate == 16_000)
-        #expect(file.fileFormat.channelCount == 1)
-        #expect(file.length > 10_000)
+        let recording = try sink.finish()
+        let audio = try #require(recording)
+        #expect(audio.count < 32_000)
+        #expect(audio.dropFirst(4).starts(with: "ftyp".utf8))
+        let player = try AVAudioPlayer(data: audio)
+        #expect(player.format.sampleRate == 16_000)
+        #expect(player.numberOfChannels == 1)
+        #expect((0.9...1.2).contains(player.duration))
+        #expect(try sink.finish() == nil)
     }
 
     @Test func heldBuffersAreDeliveredInOrderOnAttach() {
         let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-        let sink = try! RecordingSink(inputFormat: format, fileURL: nil, buffersUntilHandlerAttached: true)
+        let sink = try! RecordingSink(inputFormat: format, destination: .live)
 
         sink.process(Self.sineBuffer(format: format, frames: 100))
         sink.process(Self.sineBuffer(format: format, frames: 200))

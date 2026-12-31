@@ -11,7 +11,6 @@ struct SettingsView: View {
         apiBaseURL: SettingsStore.defaultAPIBaseURL,
         language: "",
         prompt: "",
-        startAtLogin: false,
         hotkey: .default,
         hotkeyMode: .toggle
     )
@@ -71,10 +70,7 @@ struct SettingsView: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!appState.canChangeModel && draft.model != appState.model)
-                .disabled(dictionaryCount > 1_000)
-                .disabled(!appState.canChangeModel && (!draft.vocabularyEdits.isEmpty
-                    || draft.learnVocabulary != appState.vocabularyLibrary.enabled))
+                .disabled(!appState.canChangeSettings || dictionaryCount > 1_000)
             }
             .padding([.horizontal, .bottom], 20)
             .padding(.top, 4)
@@ -108,12 +104,12 @@ struct SettingsView: View {
                     Text(model.displayName).tag(model)
                 }
             }
-            .disabled(!appState.canChangeModel)
+            .disabled(!appState.canChangeSettings)
         } header: {
             Text("Transcription")
         } footer: {
-            if !appState.canChangeModel {
-                footnote("You can change the engine after dictation finishes.")
+            if !appState.canChangeSettings {
+                footnote("Finish dictation to save settings or change the shortcut.")
             } else if draft.model == .appleOnDevice {
                 footnote("Runs locally with live results while you speak. Requires macOS 26 and a supported Mac. The language model downloads automatically the first time.")
             }
@@ -218,7 +214,7 @@ struct SettingsView: View {
                 footnote("Your dictionary is saved on this Mac. You can review the last terms sent here after dictating.")
             }
         }
-        .disabled(!appState.canChangeModel)
+        .disabled(!appState.canChangeSettings)
     }
 
     private var learningSection: some View {
@@ -245,7 +241,7 @@ struct SettingsView: View {
         } footer: {
             footnote("Save words and counts on this Mac from all three engines. Gemini receives approved spellings while learning is on. Turn it off to pause collection and sharing of learned words. Automatic context works separately.")
         }
-        .disabled(!appState.canChangeModel)
+        .disabled(!appState.canChangeSettings)
     }
 
     private var openAISection: some View {
@@ -302,6 +298,7 @@ struct SettingsView: View {
                 footnote("Press Return or keypad Enter to insert. Press Escape to cancel. Use these keys without modifiers.")
             }
         }
+        .disabled(!appState.canChangeSettings)
     }
 
     private var usesContext: Bool {
@@ -364,11 +361,16 @@ struct SettingsView: View {
 
     private var launchSection: some View {
         Section {
-            Toggle("Start at login", isOn: $draft.startAtLogin)
-                .disabled(!appState.canConfigureLaunchAtLogin)
+            Toggle("Start at login", isOn: Binding(
+                get: { draft.startAtLogin ?? appState.launchAtLogin },
+                set: { draft.startAtLogin = $0 }
+            ))
+            .disabled(!appState.canConfigureLaunchAtLogin)
         } footer: {
             if !appState.canConfigureLaunchAtLogin {
                 footnote("Launch at login can be enabled after you open the signed .app bundle.")
+            } else if appState.loginStatus == .requiresApproval {
+                footnote("Approve VoiceBar in System Settings → General → Login Items.")
             }
         }
     }
@@ -412,12 +414,15 @@ private struct ShortcutRecorder: View {
             }
         }
         .onDisappear(perform: stopRecording)
+        .onChange(of: appState.canChangeSettings) {
+            if !appState.canChangeSettings { stopRecording() }
+        }
     }
 
     private func startRecording() {
+        guard appState.beginShortcutCapture() else { return }
         validationMessage = nil
         isRecording = true
-        appState.beginShortcutCapture()
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 53 /* Escape */ && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {

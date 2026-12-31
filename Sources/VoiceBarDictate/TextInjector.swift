@@ -7,7 +7,8 @@ final class TextInjector {
     private let restoreDelay: Duration
     private let authorizedTarget: () -> pid_t?
     private let post: (CGEvent) -> Void
-    private var pendingRestore: Task<Void, Never>?
+    /// Non-nil from posting ⌘V until the destination has had time to read the clipboard.
+    private var restoreWaiters: [() -> Void]?
 
     init(
         restoreDelay: Duration = .milliseconds(600),
@@ -71,19 +72,36 @@ final class TextInjector {
         post(commandVDown)
         post(commandVUp)
 
-        // A new recording can start while the destination app reads the pasteboard.
-        pendingRestore = Task { [weak self, restoreDelay] in
-            try? await Task.sleep(for: restoreDelay)
+        // AppKit runs a modal loop during deferred quit. A main-actor task can stall there.
+        restoreWaiters = []
+        let restore: @MainActor () -> Void = {
             if pasteboard.changeCount == injectedChangeCount {
                 snapshot.restore(to: pasteboard)
             }
-            self?.pendingRestore = nil
+            let waiters = self.restoreWaiters
+            self.restoreWaiters = nil
+            waiters?.forEach { $0() }
         }
+        let timer = Timer(timeInterval: restoreDelay / .seconds(1), repeats: false) { _ in
+            MainActor.assumeIsolated { restore() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+    }
+
+    func afterPendingRestore(_ action: @escaping () -> Void) -> Bool {
+        guard restoreWaiters != nil else { return false }
+        restoreWaiters?.append(action)
+        return true
     }
 
     func waitForRestore() async {
         // Several pending requests can wake together. Recheck before starting the next one.
-        while let pendingRestore { await pendingRestore.value }
+        while restoreWaiters != nil {
+            await withCheckedContinuation { continuation in
+                restoreWaiters?.append { continuation.resume() }
+            }
+        }
     }
 }
 

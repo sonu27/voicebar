@@ -2,9 +2,13 @@ import Foundation
 
 struct OpenAITranscriptionClient {
     private static let transcriptionsPath = "/v1/audio/transcriptions"
+    private static let session = URLSession(configuration: .ephemeral)
+    var upload: @Sendable (URLRequest, Data) async throws -> (Data, URLResponse) = {
+        try await session.upload(for: $0, from: $1)
+    }
 
     func transcribe(
-        fileURL: URL,
+        audio: Data,
         apiKey: String,
         baseURL: String,
         model: String,
@@ -16,64 +20,45 @@ struct OpenAITranscriptionClient {
             throw TranscriptionError.invalidBaseURL(baseURL)
         }
 
-        // Stream the multipart body from disk instead of holding the whole recording in memory.
+        try Task.checkCancellation()
         let boundary = "Boundary-\(UUID().uuidString)"
-        let bodyFileURL = try MultipartFormBody(
+        let body = Self.multipartBody(
             boundary: boundary,
             fields: Self.formFields(model: model, prompt: prompt, language: language),
-            file: .init(fieldName: "file", fileURL: fileURL, contentType: "audio/m4a")
-        ).writeToTemporaryFile()
-        defer { try? FileManager.default.removeItem(at: bodyFileURL) }
+            audio: audio
+        )
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: bodyFileURL)
-        guard let response = response as? HTTPURLResponse else {
-            throw TranscriptionError.invalidResponse
-        }
-
-        guard (200..<300).contains(response.statusCode) else {
-            if let apiError = try? JSONDecoder().decode(OpenAIErrorEnvelope.self, from: data) {
-                if
-                    let suggestedBaseURL = Self.suggestedRegionalBaseURL(from: apiError.error.message),
-                    URL(string: suggestedBaseURL)?.host?.lowercased() != URL(string: normalizedBaseURL)?.host?.lowercased(),
-                    let retryEndpoint = URL(string: suggestedBaseURL + Self.transcriptionsPath)
-                {
-                    var retryRequest = request
-                    retryRequest.url = retryEndpoint
-
-                    let (retryData, retryResponse) = try await URLSession.shared.upload(for: retryRequest, fromFile: bodyFileURL)
-                    guard let retryHTTPResponse = retryResponse as? HTTPURLResponse else {
-                        throw TranscriptionError.invalidResponse
-                    }
-
-                    if (200..<300).contains(retryHTTPResponse.statusCode) {
-                        let retryResult = try JSONDecoder().decode(TranscriptionResponse.self, from: retryData)
-                        return retryResult.text
-                    }
-
-                    if let retryAPIError = try? JSONDecoder().decode(OpenAIErrorEnvelope.self, from: retryData) {
-                        let retryMessage = Self.appendRegionalHintIfNeeded(
-                            retryAPIError.error.message,
-                            currentBaseURL: suggestedBaseURL
-                        )
-                        throw TranscriptionError.apiError(retryMessage)
-                    }
-
-                    throw TranscriptionError.httpError(retryHTTPResponse.statusCode)
-                }
-
-                let message = Self.appendRegionalHintIfNeeded(apiError.error.message, currentBaseURL: normalizedBaseURL)
-                throw TranscriptionError.apiError(message)
+        var retryBaseURL: String?
+        while true {
+            try Task.checkCancellation()
+            let (data, response) = try await upload(request, body)
+            guard let response = response as? HTTPURLResponse else {
+                throw TranscriptionError.invalidResponse
             }
-            throw TranscriptionError.httpError(response.statusCode)
-        }
+            if (200..<300).contains(response.statusCode) {
+                return try JSONDecoder().decode(TranscriptionResponse.self, from: data).text
+            }
 
-        let result = try JSONDecoder().decode(TranscriptionResponse.self, from: data)
-        return result.text
+            guard let apiError = try? JSONDecoder().decode(OpenAIErrorEnvelope.self, from: data) else {
+                throw TranscriptionError.httpError(response.statusCode)
+            }
+            let message = apiError.error.message
+            guard retryBaseURL == nil,
+                  let suggested = Self.suggestedRegionalBaseURL(from: message),
+                  let retryEndpoint = URL(string: suggested + Self.transcriptionsPath),
+                  retryEndpoint.host?.lowercased() != endpoint.host?.lowercased() else {
+                throw TranscriptionError.apiError(
+                    Self.appendRegionalHintIfNeeded(message, currentBaseURL: retryBaseURL ?? normalizedBaseURL)
+                )
+            }
+            retryBaseURL = suggested
+            request.url = retryEndpoint
+        }
     }
 
     static func normalizeBaseURL(_ baseURL: String) -> String {
@@ -99,6 +84,25 @@ struct OpenAITranscriptionClient {
         }
 
         return fields
+    }
+
+    static func multipartBody(boundary: String, fields: [(name: String, value: String)], audio: Data) -> Data {
+        var header = ""
+        for field in fields {
+            header += "--\(boundary)\r\n"
+            header += "Content-Disposition: form-data; name=\"\(field.name)\"\r\n\r\n"
+            header += "\(field.value)\r\n"
+        }
+        header += "--\(boundary)\r\n"
+        header += "Content-Disposition: form-data; name=\"file\"; filename=\"recording.m4a\"\r\n"
+        header += "Content-Type: audio/m4a\r\n\r\n"
+        let footer = "\r\n--\(boundary)--\r\n"
+
+        var body = Data(capacity: header.utf8.count + audio.count + footer.utf8.count)
+        body.append(contentsOf: header.utf8)
+        body.append(audio)
+        body.append(contentsOf: footer.utf8)
+        return body
     }
 
     static func appendRegionalHintIfNeeded(_ message: String, currentBaseURL: String) -> String {
@@ -142,57 +146,6 @@ struct OpenAITranscriptionClient {
         }
 
         return "https://\(host)"
-    }
-}
-
-/// Writes a `multipart/form-data` body to a temporary file, copying the attached file in chunks.
-struct MultipartFormBody {
-    struct FilePart {
-        var fieldName: String
-        var fileURL: URL
-        var contentType: String
-    }
-
-    var boundary: String
-    var fields: [(name: String, value: String)]
-    var file: FilePart
-
-    func writeToTemporaryFile() throws -> URL {
-        let bodyURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("VoiceBar-upload-\(UUID().uuidString)")
-            .appendingPathExtension("multipart")
-        guard FileManager.default.createFile(atPath: bodyURL.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-
-        do {
-            let output = try FileHandle(forWritingTo: bodyURL)
-            defer { try? output.close() }
-
-            var header = ""
-            for field in fields {
-                header += "--\(boundary)\r\n"
-                header += "Content-Disposition: form-data; name=\"\(field.name)\"\r\n\r\n"
-                header += "\(field.value)\r\n"
-            }
-            header += "--\(boundary)\r\n"
-            header += "Content-Disposition: form-data; name=\"\(file.fieldName)\"; filename=\"\(file.fileURL.lastPathComponent)\"\r\n"
-            header += "Content-Type: \(file.contentType)\r\n\r\n"
-            try output.write(contentsOf: Data(header.utf8))
-
-            let input = try FileHandle(forReadingFrom: file.fileURL)
-            defer { try? input.close() }
-            while let chunk = try input.read(upToCount: 256 * 1024), !chunk.isEmpty {
-                try output.write(contentsOf: chunk)
-            }
-
-            try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
-        } catch {
-            try? FileManager.default.removeItem(at: bodyURL)
-            throw error
-        }
-
-        return bodyURL
     }
 }
 

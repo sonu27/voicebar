@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.appearance = NSAppearance(named: .darkAqua)
 
         let appState = AppState()
+        appState.start()
         let settings = SettingsWindowController(appState: appState)
         self.appState = appState
         settingsWindowController = settings
@@ -36,6 +37,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugSnapshots.writeOverlayStates()
         DebugSnapshots.watchForCommands()
         #endif
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let appState else { return .terminateNow }
+        return appState.prepareForTermination {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
     }
 
     @objc private func showSettings() {

@@ -84,7 +84,9 @@ VoiceBar reuses the same preferences and Keychain entries. macOS also checks the
 | Reuse the last result | Click the waveform and choose **Copy** or **Paste again**. |
 | Switch engines | Open the menu bar panel between dictations. You can also start and stop recording there. |
 
-The overlay shows elapsed time, microphone levels and warnings if audio stops coming through. VoiceBar runs without a Dock icon and only listens during dictation. The signed app also supports **Start at login**.
+The overlay shows elapsed time, microphone levels and warnings if audio stops coming through. VoiceBar runs without a Dock icon and only listens during dictation. Finish dictation before saving settings or recording a new shortcut.
+
+The signed app also supports **Start at login**. VoiceBar reads the current setting from macOS. If approval is pending, approve VoiceBar in **System Settings → General → Login Items**, then save again.
 
 ## 🎛️ Tune your transcription
 
@@ -136,7 +138,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 
 - **API keys** live in separate macOS Keychain entries. VoiceBar reads a key when you use that engine for dictation or open its settings. Apple On-Device needs neither key.
 - **Keyboard and mouse** — VoiceBar registers your chosen shortcut with macOS and adds plain Escape, Return and keypad Enter only during dictation. Modified combinations such as ⌘⌥Esc remain available to macOS. VoiceBar doesn't monitor general typing or mouse movement across apps. The overlay checks the pointer position when it appears to choose a display.
-- **Audio** stays local with Apple. VoiceBar deletes temporary OpenAI recordings after the request or cancellation. Cancelling a cloud dictation discards the result but cannot recall data already sent.
+- **Audio** stays local with Apple. For OpenAI, VoiceBar compresses audio to M4A as you speak and uploads it from memory. It creates no temporary recording or upload files. Cancelling a cloud dictation discards the result but cannot recall data already sent.
 - **Vocabulary** lives in local preferences. The dictionary and learning library can contain private names. The library stores words and counts without keeping entire transcripts.
 - **The last transcript** stays in memory until replaced or you quit. VoiceBar pastes with ⌘V and restores your previous clipboard if it hasn’t changed. Clipboard managers may retain the text.
 

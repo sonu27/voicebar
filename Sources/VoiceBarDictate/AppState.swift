@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import Observation
+import ServiceManagement
 import Speech
 
 /// Where the dictation pipeline is. A single value replaces separate flags that could disagree.
@@ -44,7 +45,8 @@ struct SettingsDraft: Equatable {
     var apiBaseURL: String
     var language: String
     var prompt: String
-    var startAtLogin: Bool
+    /// Only a deliberate edit may change the system login item.
+    var startAtLogin: Bool?
     var hotkey: Hotkey
     var hotkeyMode: HotkeyMode
 }
@@ -61,7 +63,9 @@ final class AppState {
     private(set) var errorMessage: String?
     private(set) var lastTranscript = ""
     private(set) var lastTranscriptDate: Date?
-    private(set) var launchAtLogin = false
+    private(set) var loginStatus: SMAppService.Status
+    var launchAtLogin: Bool { loginStatus == .enabled || loginStatus == .requiresApproval }
+    private(set) var isTerminating = false
     /// 0...1 while the Apple On-Device language model downloads, otherwise nil.
     private(set) var appleModelDownloadProgress: Double?
     /// The display name of the language being downloaded, e.g. "English (United Kingdom)".
@@ -90,7 +94,7 @@ final class AppState {
 
     var isRecording: Bool { phase == .recording }
     var isTranscribing: Bool { phase == .transcribing }
-    var canChangeModel: Bool { phase == .idle }
+    var canChangeSettings: Bool { phase == .idle && !isTerminating }
 
     var isUsingDotEnvAPIKey: Bool {
         settingsStore.isUsingDotEnvAPIKey
@@ -121,7 +125,6 @@ final class AppState {
             apiBaseURL: apiBaseURL,
             language: language,
             prompt: prompt,
-            startAtLogin: launchAtLogin,
             hotkey: hotkey,
             hotkeyMode: hotkeyMode
         )
@@ -162,11 +165,13 @@ final class AppState {
     }
 
     @ObservationIgnored private let settingsStore: SettingsStore
-    @ObservationIgnored private let launchAtLoginService = LaunchAtLoginService()
+    @ObservationIgnored private let launchAtLoginService: LaunchAtLoginService
     @ObservationIgnored private let recorderService = AudioRecorderService()
     @ObservationIgnored private let transcriptionClient = OpenAITranscriptionClient()
-    @ObservationIgnored private let textInjector = TextInjector()
-    @ObservationIgnored private let hotkeyManager = HotkeyManager()
+    @ObservationIgnored private let textInjector: TextInjector
+    @ObservationIgnored private let hotkeyManager: HotkeyManager
+    @ObservationIgnored private let registerShortcut: (Hotkey) throws -> Void
+    @ObservationIgnored private var registeredShortcut: Hotkey?
     @ObservationIgnored private let escapeKeyMonitor: EscapeKeyMonitor
     @ObservationIgnored private let recordingOverlay: RecordingOverlayController
 
@@ -184,14 +189,24 @@ final class AppState {
     @ObservationIgnored private var appActivationObserver: NSObjectProtocol?
 
     private enum ActiveRecording {
-        /// Audio is written to a file and uploaded after recording stops.
+        /// Compressed audio stays in memory until the upload finishes.
         case openAI(apiKey: String)
         /// Audio streams into a live session; `startTask` attaches the session to the recorder.
         case live(any LiveTranscriptionSession, startTask: Task<Void, Error>?)
     }
 
-    init(settingsStore: SettingsStore = SettingsStore()) {
+    init(
+        settingsStore: SettingsStore = SettingsStore(),
+        launchAtLoginService: LaunchAtLoginService = LaunchAtLoginService(),
+        textInjector: TextInjector = TextInjector(),
+        registerShortcut: ((Hotkey) throws -> Void)? = nil
+    ) {
         self.settingsStore = settingsStore
+        self.launchAtLoginService = launchAtLoginService
+        self.textInjector = textInjector
+        let hotkeyManager = HotkeyManager()
+        self.hotkeyManager = hotkeyManager
+        self.registerShortcut = registerShortcut ?? hotkeyManager.register
         self.escapeKeyMonitor = EscapeKeyMonitor(hotkeyManager: hotkeyManager)
         self.recordingOverlay = RecordingOverlayController(model: RecordingOverlayModel(
             inspectorExpanded: settingsStore.contextInspectorExpanded,
@@ -204,7 +219,7 @@ final class AppState {
         self.apiBaseURL = settingsStore.apiBaseURL
         self.language = settingsStore.language
         self.prompt = settingsStore.prompt
-        self.launchAtLogin = settingsStore.startAtLogin
+        self.loginStatus = launchAtLoginService.status
         self.hotkey = settingsStore.hotkey
         self.hotkeyMode = settingsStore.hotkeyMode
 
@@ -228,21 +243,35 @@ final class AppState {
             self?.handleInputInterrupted()
         }
 
-        registerHotkey()
-        trackPreviousApplication()
-        refreshPermissions()
-
         if let legacyModelID = settingsStore.migratedLegacyModelID {
             statusMessage = "\(legacyModelID) was retired. Now using \(openAIModelID)."
             infoMessage = statusMessage
         }
+    }
 
-        syncLaunchAtLoginPreferenceAtStartup()
+    func start() {
+        registerHotkey()
+        trackPreviousApplication()
+        refreshPermissions()
         scheduleStartupPermissionCheck()
 
         if model == .appleOnDevice {
             prepareAppleModelIfNeeded()
         }
+    }
+
+    /// Invalidate queued pastes synchronously. Only a paste already posted needs time to finish.
+    func prepareForTermination(afterRestore: @escaping () -> Void) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        startGeneration &+= 1
+        hotkeyManager.unregister()
+        registeredShortcut = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        if activeRecording != nil { cancelRecording() }
+        phase = .idle
+        return textInjector.afterPendingRestore(afterRestore) ? .terminateLater : .terminateNow
     }
 
     // MARK: - Menu and Settings actions
@@ -257,7 +286,7 @@ final class AppState {
     }
 
     func setEngine(_ newModel: TranscriptionModel) {
-        guard canChangeModel, newModel != model else { return }
+        guard canChangeSettings, newModel != model else { return }
         var draft = currentSettings
         draft.model = newModel
         saveSettings(draft)
@@ -267,6 +296,7 @@ final class AppState {
     func refreshPermissions() {
         appControl = .current()
         microphoneAccess = recorderService.microphoneAccess
+        loginStatus = launchAtLoginService.status
     }
 
     func dismissError() {
@@ -295,7 +325,7 @@ final class AppState {
 
     /// Pastes the last transcript again into the app the user was in before opening the popover.
     func pasteLastTranscript() {
-        guard phase == .idle, !lastTranscript.isEmpty else { return }
+        guard !isTerminating, phase == .idle, !lastTranscript.isEmpty else { return }
         let text = lastTranscript
         let generation = startGeneration
         Task { await insert(text, generation: generation) }
@@ -303,13 +333,41 @@ final class AppState {
 
     @discardableResult
     func saveSettings(_ draft: SettingsDraft) -> Bool {
-        do {
-            try settingsStore.saveAPIKeys(draft.apiKeys)
-        } catch {
-            setError(error.localizedDescription)
+        guard canChangeSettings else {
+            setError("Finish dictation before saving settings.")
             return false
         }
 
+        let shortcutChanged = draft.hotkey != hotkey
+        var previousLogin: Bool?
+        do {
+            try ensureShortcutRegistered(draft.hotkey)
+            if let requested = draft.startAtLogin {
+                loginStatus = launchAtLoginService.status
+                let previous = launchAtLogin
+                try launchAtLoginService.setEnabled(requested)
+                loginStatus = launchAtLoginService.status
+                if previous != requested { previousLogin = previous }
+            }
+            // Save credentials last so the OpenAI key and endpoint always change together.
+            try settingsStore.saveAPIKeys(draft.apiKeys)
+        } catch {
+            var message = error.localizedDescription
+            if shortcutChanged {
+                do { try ensureShortcutRegistered(hotkey) }
+                catch { message += " Could not restore the previous shortcut. \(error.localizedDescription)" }
+            }
+            if let previousLogin {
+                do { try launchAtLoginService.setEnabled(previousLogin) }
+                catch { message += " Check Start at login. \(error.localizedDescription)" }
+            }
+            loginStatus = launchAtLoginService.status
+            refreshKeyStatus()
+            setError(message)
+            return false
+        }
+
+        clearError()
         let previousModel = model
         let previousLanguage = language
         if draft.geminiPreferences != geminiPreferences {
@@ -325,8 +383,7 @@ final class AppState {
             lastGeminiContext = nil
         }
 
-        if canChangeModel, draft.model != model {
-            clearError()
+        if draft.model != model {
             model = draft.model
             settingsStore.model = draft.model
         }
@@ -353,20 +410,20 @@ final class AppState {
         hotkeyMode = draft.hotkeyMode
         settingsStore.hotkeyMode = draft.hotkeyMode
 
-        if draft.hotkey != hotkey {
-            setHotkey(draft.hotkey)
-        }
-
-        if draft.startAtLogin != launchAtLogin {
-            setLaunchAtLogin(draft.startAtLogin)
+        if shortcutChanged {
+            hotkey = draft.hotkey
+            settingsStore.hotkey = hotkey
         }
         refreshKeyStatus()
         return true
     }
 
     /// Stops the global shortcut from firing while the Settings window records a new one.
-    func beginShortcutCapture() {
+    func beginShortcutCapture() -> Bool {
+        guard canChangeSettings else { return false }
         hotkeyManager.unregister()
+        registeredShortcut = nil
+        return true
     }
 
     func endShortcutCapture() {
@@ -374,7 +431,7 @@ final class AppState {
     }
 
     func copyLastTranscriptToClipboard() {
-        guard !lastTranscript.isEmpty else { return }
+        guard !isTerminating, !lastTranscript.isEmpty else { return }
         TextInjector.copyToClipboard(lastTranscript)
         statusMessage = "Last transcript copied."
     }
@@ -430,50 +487,21 @@ final class AppState {
         try? await Task.sleep(for: .milliseconds(80))
     }
 
-    private func setHotkey(_ newHotkey: Hotkey) {
-        let previous = hotkey
-        do {
-            try hotkeyManager.register(newHotkey)
-            hotkey = newHotkey
-            settingsStore.hotkey = newHotkey
-            statusMessage = "Shortcut set to \(newHotkey.displayString)."
-        } catch {
-            try? hotkeyManager.register(previous)
-            setError(error.localizedDescription)
-        }
+    /// Carbon drops the old registration before attempting a new one. Retry even an unchanged
+    /// shortcut after a failed registration or rollback.
+    private func ensureShortcutRegistered(_ shortcut: Hotkey) throws {
+        guard registeredShortcut != shortcut else { return }
+        registeredShortcut = nil
+        try registerShortcut(shortcut)
+        registeredShortcut = shortcut
     }
 
     private func registerHotkey() {
+        guard !isTerminating else { return }
         do {
-            try hotkeyManager.register(hotkey)
+            try ensureShortcutRegistered(hotkey)
         } catch {
             setError("Could not register global shortcut. \(error.localizedDescription)")
-        }
-    }
-
-    private func setLaunchAtLogin(_ enabled: Bool) {
-        settingsStore.startAtLogin = enabled
-        launchAtLogin = enabled
-
-        guard launchAtLoginService.isSupportedEnvironment else { return }
-
-        do {
-            try launchAtLoginService.setEnabled(enabled)
-            let effectiveState = launchAtLoginService.isEnabled()
-            launchAtLogin = effectiveState
-            settingsStore.startAtLogin = effectiveState
-
-            if effectiveState == enabled {
-                statusMessage = enabled ? "Start at login enabled." : "Start at login disabled."
-                return
-            }
-
-            setError("Start at login is pending approval in System Settings > General > Login Items.")
-        } catch {
-            let effectiveState = launchAtLoginService.isEnabled()
-            launchAtLogin = effectiveState
-            settingsStore.startAtLogin = effectiveState
-            setError("Could not update start at login: \(error.localizedDescription)")
         }
     }
 
@@ -551,7 +579,7 @@ final class AppState {
     /// Moves to `.starting` synchronously, so a key release or Escape that arrives during the
     /// async checks below always sees the right phase.
     private func startRecording() {
-        guard phase == .idle else { return }
+        guard !isTerminating, phase == .idle else { return }
         clearError()
         phase = .starting
         startGeneration &+= 1
@@ -578,6 +606,7 @@ final class AppState {
     }
 
     private func performStart(generation: Int) async {
+        guard isCurrentStart(generation) else { return }
         let selectedModel = model
         let language = language.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String
@@ -604,7 +633,7 @@ final class AppState {
         do {
             switch selectedModel {
             case .gptTranscribe:
-                _ = try await recorderService.startRecording(writesFile: true, retryIf: { isCurrentStart(generation) })
+                _ = try await recorderService.startRecording(destination: .m4a, retryIf: { isCurrentStart(generation) })
                 activeRecording = .openAI(apiKey: key)
             case .gemini:
                 activeRecording = try await startGeminiRecording(apiKey: key, language: language, generation: generation)
@@ -654,7 +683,7 @@ final class AppState {
     /// Buffer the first words while the selected live transcriber prepares.
     private func startLiveCapture(generation: Int) async throws -> RecordingSink {
         try await recorderService.startRecording(
-            writesFile: false, buffersUntilHandlerAttached: true, retryIf: { isCurrentStart(generation) }
+            destination: .live, retryIf: { isCurrentStart(generation) }
         )
     }
 
@@ -683,7 +712,7 @@ final class AppState {
             sink.attachBufferHandler(handler)
             return .live(session, startTask: nil)
         } catch {
-            recorderService.stopRecording()
+            _ = try? recorderService.stopRecording()
             throw error
         }
     }
@@ -740,22 +769,26 @@ final class AppState {
         recordingOverlay.showTranscribing(engineName: model.shortName)
         statusMessage = "Transcribing..."
 
-        let audioFileURL = recorderService.stopRecording()
         defer {
             // Escape can release a queued paste while a previous clipboard restore is still pending.
             if startGeneration == generation {
                 transcriptionTask = nil
                 phase = .idle
             }
-            if let audioFileURL {
-                try? FileManager.default.removeItem(at: audioFileURL)
-            }
+        }
+
+        let audio: Data?
+        do {
+            audio = try recorderService.stopRecording()
+        } catch {
+            failTranscription(error.localizedDescription)
+            return
         }
 
         let task: Task<String, Error>
         switch recording {
         case .openAI(let apiKey):
-            guard let audioFileURL else {
+            guard let audio, !audio.isEmpty else {
                 failTranscription("No audio was recorded.")
                 return
             }
@@ -766,7 +799,7 @@ final class AppState {
             let language = language
             task = Task {
                 try await client.transcribe(
-                    fileURL: audioFileURL,
+                    audio: audio,
                     apiKey: apiKey,
                     baseURL: baseURL,
                     model: modelID,
@@ -863,9 +896,7 @@ final class AppState {
         guard let recording = activeRecording else { return }
         activeRecording = nil
 
-        if let audioURL = recorderService.stopRecording() {
-            try? FileManager.default.removeItem(at: audioURL)
-        }
+        _ = try? recorderService.stopRecording()
         if case .live(let session, let startTask) = recording {
             startTask?.cancel()
             Task { await session.cancel() }
@@ -1022,19 +1053,6 @@ final class AppState {
                 if access.paste == .all && access.accessibility == .all { return }
             }
         }
-    }
-
-    private func syncLaunchAtLoginPreferenceAtStartup() {
-        guard launchAtLoginService.isSupportedEnvironment else { return }
-
-        do {
-            try launchAtLoginService.setEnabled(launchAtLogin)
-        } catch {
-            // Fall through and report the effective state.
-        }
-        let effectiveState = launchAtLoginService.isEnabled()
-        launchAtLogin = effectiveState
-        settingsStore.startAtLogin = effectiveState
     }
 }
 

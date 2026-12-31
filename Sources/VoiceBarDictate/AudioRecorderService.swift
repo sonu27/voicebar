@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 /// Microphone permission and capture via `AVAudioEngine`.
-/// Audio can be encoded to a local m4a file (OpenAI) and/or streamed to a buffer handler (Apple On-Device or Gemini Live).
+/// OpenAI receives compressed M4A data. Apple and Gemini consume live buffers.
 @MainActor
 final class AudioRecorderService {
     /// Called when the input device changes or disappears mid-recording (the engine stops itself).
@@ -34,18 +34,12 @@ final class AudioRecorderService {
         }
     }
 
-    /// Starts capturing from the default input device.
-    /// - Parameters:
-    ///   - writesFile: Encode audio to a temporary m4a file, returned by `stopRecording()`.
-    ///   - buffersUntilHandlerAttached: Hold captured audio until `RecordingSink.attachBufferHandler(_:)` is called,
-    ///     so nothing is lost while a live transcriber starts up.
-    ///   - retryIf: Check that the original shortcut press still wants to record after a retry delay.
     func startRecording(
-        writesFile: Bool, buffersUntilHandlerAttached: Bool = false, retryIf: () -> Bool
+        destination: RecordingSink.Destination, retryIf: () -> Bool
     ) async throws -> RecordingSink {
         let (engine, sink) = try await Self.withInputRetry(ifCurrent: retryIf) {
             guard self.engine == nil else { throw RecorderError.alreadyRecording }
-            return try Self.startEngine(writesFile: writesFile, buffersUntilHandlerAttached: buffersUntilHandlerAttached)
+            return try Self.startEngine(destination: destination)
         }
 
         configurationObserver = NotificationCenter.default.addObserver(
@@ -77,8 +71,7 @@ final class AudioRecorderService {
     }
 
     private static func startEngine(
-        writesFile: Bool,
-        buffersUntilHandlerAttached: Bool
+        destination: RecordingSink.Destination
     ) throws -> (AVAudioEngine, RecordingSink) {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -87,30 +80,21 @@ final class AudioRecorderService {
             throw RecorderError.noInputDevice
         }
 
-        let fileURL = writesFile ? try makeRecordingURL() : nil
-        let sink = try RecordingSink(
-            inputFormat: inputFormat,
-            fileURL: fileURL,
-            buffersUntilHandlerAttached: buffersUntilHandlerAttached
-        )
-
+        let sink = try RecordingSink(inputFormat: inputFormat, destination: destination)
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: sink.makeTapBlock())
         engine.prepare()
         do {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
-            if let url = sink.finishFile() {
-                try? FileManager.default.removeItem(at: url)
-            }
             throw RecorderError.recordingFailed(error.localizedDescription)
         }
         return (engine, sink)
     }
 
-    /// Stops capture and finalizes the file, if one was written. Safe to call when not recording.
+    /// Finalize captured M4A data, or return nil for a live session.
     @discardableResult
-    func stopRecording() -> URL? {
+    func stopRecording() throws -> Data? {
         guard let engine else {
             return nil
         }
@@ -122,23 +106,13 @@ final class AudioRecorderService {
         }
         configurationObserver = nil
 
-        let fileURL = sink?.finishFile()
         self.engine = nil
-        self.sink = nil
-        return fileURL
+        defer { self.sink = nil }
+        return try sink?.finish()
     }
 
     func currentInputLevel() -> Double {
         sink?.currentLevel ?? 0
-    }
-
-    private static func makeRecordingURL() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "VoiceBar",
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("m4a")
     }
 }
 
@@ -147,50 +121,34 @@ final class AudioRecorderService {
 final class RecordingSink: @unchecked Sendable {
     typealias BufferHandler = @Sendable (AVAudioPCMBuffer) -> Void
 
-    /// Speech models work at 16 kHz mono, which also keeps uploads small.
-    static var fileSettings: [String: Any] {
-        [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 16_000.0,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
-        ]
-    }
+    enum Destination { case m4a, live }
 
     static let minimumMeteringPower = -50.0
 
     let inputFormat: AVAudioFormat
-    let fileURL: URL?
 
     private let lock = NSLock()
-    private var file: AVAudioFile?
-    private let fileConverter: PCMConverter?
-    // Reading the meter on the main thread must never wait for conversion or file I/O.
+    private var recording: InMemoryRecording?
+    private let converter: PCMConverter?
+    private var recordingError: Error?
+    // Reading the meter must never wait for conversion or encoding.
     private let levelLock = NSLock()
     private var level = 0.0
     private var bufferHandler: BufferHandler?
-    private var holdsBuffers: Bool
     private var heldBuffers: [AVAudioPCMBuffer] = []
 
-    init(inputFormat: AVAudioFormat, fileURL: URL?, buffersUntilHandlerAttached: Bool) throws {
+    init(inputFormat: AVAudioFormat, destination: Destination) throws {
         self.inputFormat = inputFormat
-        self.fileURL = fileURL
-        self.holdsBuffers = buffersUntilHandlerAttached
-
-        if let fileURL {
-            let file = try AVAudioFile(
-                forWriting: fileURL,
-                settings: Self.fileSettings,
-                commonFormat: .pcmFormatFloat32,
-                interleaved: false
-            )
-            guard let converter = PCMConverter(from: inputFormat, to: file.processingFormat) else {
+        switch destination {
+        case .m4a:
+            let recording = try InMemoryRecording()
+            guard let converter = PCMConverter(from: inputFormat, to: recording.processingFormat) else {
                 throw RecorderError.unsupportedInputFormat
             }
-            self.file = file
-            self.fileConverter = converter
-        } else {
-            self.fileConverter = nil
+            self.recording = recording
+            self.converter = converter
+        case .live:
+            converter = nil
         }
     }
 
@@ -208,13 +166,16 @@ final class RecordingSink: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        if let file, let fileConverter, let converted = fileConverter.convert(buffer) {
-            try? file.write(from: converted)
-        }
-
-        if let bufferHandler {
+        if let converter {
+            guard recordingError == nil, let recording, let converted = converter.convert(buffer) else { return }
+            do {
+                try recording.write(from: converted)
+            } catch {
+                recordingError = error
+            }
+        } else if let bufferHandler {
             bufferHandler(buffer)
-        } else if holdsBuffers, let copy = buffer.deepCopy() {
+        } else if let copy = buffer.deepCopy() {
             heldBuffers.append(copy)
         }
     }
@@ -228,17 +189,16 @@ final class RecordingSink: @unchecked Sendable {
             handler(buffer)
         }
         heldBuffers.removeAll()
-        holdsBuffers = false
         bufferHandler = handler
     }
 
-    /// Releases the file so AVAudioFile finalizes it, and returns its URL.
-    func finishFile() -> URL? {
-        lock.lock()
-        defer { lock.unlock() }
-
-        file = nil
-        return fileURL
+    func finish() throws -> Data? {
+        try lock.withLock {
+            guard let recording else { return nil }
+            defer { self.recording = nil }
+            if let recordingError { throw recordingError }
+            return try recording.finish()
+        }
     }
 
     var currentLevel: Double {

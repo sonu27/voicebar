@@ -5,11 +5,12 @@ import Testing
 
 @Suite("VoiceBar upgrade and Keychain access")
 struct KeychainTests {
-    private final class Keychain: KeychainAccess {
+    final class Keychain: KeychainAccess {
         var items: [String: String] = [:]
         var reads: [String] = []
         var writes: [String] = []
         var denied = false
+        var failingWrites: Set<Int> = []
 
         func contains(account: String) -> Bool { items[account] != nil }
 
@@ -21,12 +22,13 @@ struct KeychainTests {
 
         func save(_ value: String, account: String) throws {
             writes.append(account)
-            if denied { throw KeychainError.saveFailed(errSecUserCanceled) }
+            if denied || failingWrites.contains(writes.count) { throw KeychainError.saveFailed(errSecUserCanceled) }
             items[account] = value
         }
 
         func delete(account: String) throws {
             writes.append(account)
+            if denied || failingWrites.contains(writes.count) { throw KeychainError.deleteFailed(errSecUserCanceled) }
             items[account] = nil
         }
     }
@@ -96,6 +98,51 @@ struct KeychainTests {
         current.denied = false
         try store.saveAPIKeys([.gemini: "edited"])
         #expect(current.items[gemini] == "edited")
+    }
+
+    @Test(arguments: [("", "new"), ("old", "new"), ("old", "")])
+    func secondWriteFailureRestoresKeychainAndCache(original: String, change: String) throws {
+        if !original.isEmpty { current.items[gemini] = original }
+        current.items[openAI] = "existing"
+        let before = current.items
+        let store = makeStore()
+        _ = try store.apiKey(for: .gemini)
+        _ = try store.apiKey(for: .gptTranscribe)
+        let edits: [TranscriptionModel: String] = [.gemini: change, .gptTranscribe: "updated"]
+        current.failingWrites = [2]
+        #expect(throws: KeychainError.self) { try store.saveAPIKeys(edits) }
+        #expect(current.items == before)
+        #expect(current.writes == [gemini, openAI, gemini])
+        #expect(try store.apiKey(for: .gemini) == original)
+        #expect(try store.apiKey(for: .gptTranscribe) == "existing")
+
+        try store.saveAPIKeys(edits)
+        #expect(current.items[gemini] == (change.isEmpty ? nil : change))
+        #expect(current.items[openAI] == "updated")
+        #expect(current.reads == [gemini, openAI])
+    }
+
+    @Test func rollbackFailureReportsChangedProviderAndAllowsRetry() throws {
+        let store = makeStore()
+        current.items[openAI] = "existing"
+        _ = try store.apiKey(for: .gemini)
+        _ = try store.apiKey(for: .gptTranscribe)
+        current.failingWrites = [2, 3]
+        let edits: [TranscriptionModel: String] = [.gemini: "changed", .gptTranscribe: ""]
+        do {
+            try store.saveAPIKeys(edits)
+            Issue.record("Expected a partial save error")
+        } catch {
+            #expect(error.localizedDescription.contains("Gemini"))
+            #expect(!error.localizedDescription.contains("changed"))
+        }
+        #expect(current.items[gemini] == "changed")
+        #expect(try store.apiKey(for: .gemini) == "changed")
+        #expect(try store.apiKey(for: .gptTranscribe) == "existing")
+
+        try store.saveAPIKeys(edits)
+        #expect(current.items[openAI] == nil)
+        #expect(current.writes == [gemini, openAI, gemini, openAI])
     }
 
     @Test func clearedOpenAIKeyStaysEmptyAfterRelaunch() throws {

@@ -38,7 +38,7 @@ Debug builds look for `.env` in the working directory or its parents. Set `VOICE
 
 ### Tests and interface previews
 
-The [Swift Testing suite](../Tests/VoiceBarDictateTests) covers settings and migrations, shortcut validation, vocabulary, audio conversion, OpenAI request construction and Gemini streaming with a simulated WebSocket. It also simulates permissions and checks ⌘V events and clipboard restoration on a private pasteboard. Follow the [manual verification checklist](../AGENTS.md#manual-verification-checklist) for microphone capture, real transcription, paste into other apps and system permission changes.
+The [Swift Testing suite](../Tests/VoiceBarDictateTests) covers settings and rollback, login approval, shortcut validation, vocabulary, in-memory M4A encoding, OpenAI uploads and Gemini streaming. It simulates provider responses and permissions and checks ⌘V events and clipboard restoration on a private pasteboard, including during quit. Follow the [manual verification checklist](../AGENTS.md#manual-verification-checklist) for microphone capture, real transcription, paste into other apps and system permission changes.
 
 To compare debug builds with the [design reference](design/README.md), set `VOICEBAR_SNAPSHOT_DIR` to an existing directory. The app writes overlay PNGs on launch. Create a file named `cmd-popovers` in that directory to render the menu bar panel states. Use sample data for any images you share.
 
