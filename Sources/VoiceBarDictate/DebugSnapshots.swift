@@ -61,7 +61,12 @@ enum DebugSnapshots {
 
         // ImageRenderer omits native scroll views. Host the actual overlay offscreen instead.
         let model = RecordingOverlayModel()
-        let hosting = NSHostingView(rootView: RecordingOverlayView(model: model).background(Color(hex: 0x0B0C0F)))
+        // Keep the same comparison canvas. Offscreen view captures omit the NSPanel shadow.
+        let hosting = NSHostingView(rootView: RecordingOverlayView(model: model)
+            .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+            .padding(.bottom, 20)
+            .frame(width: 600, height: 543, alignment: .bottom)
+            .background(Color(hex: 0x0B0C0F)))
         let window = NSWindow(
             contentRect: NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: hosting.fittingSize),
             styleMask: [.borderless], backing: .buffered, defer: false

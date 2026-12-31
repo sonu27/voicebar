@@ -7,65 +7,82 @@ final class EscapeKeyMonitor {
     var onEscapePressed: (() -> Void)?
     var onReturnPressed: (() -> Void)?
 
+    // Each installation returns the matching cleanup action. No system listeners exist at launch.
+    typealias Removal = () -> Void
+    private let installTap: (EscapeKeyMonitor) -> Removal?
+    private let installFallback: (EscapeKeyMonitor) -> Removal
+    private var removeTap: Removal?
+    private var removeFallback: Removal?
     private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var fallbackGlobalMonitor: Any?
-    private var fallbackLocalMonitor: Any?
-    private var isCaptureActive = false
-    private(set) var hasExclusiveCapture = false
+    var hasExclusiveCapture: Bool { removeTap != nil }
 
-    init() {
-        hasExclusiveCapture = setupEventTap()
-        guard !hasExclusiveCapture else { return }
-
-        // Fallback keeps hotkeys functional if event tap permissions are unavailable,
-        // but it cannot prevent keys from reaching the focused app.
-        fallbackGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            self?.handleFallback(event)
-        }
-        fallbackLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            self?.handleFallback(event)
-            return event
-        }
-    }
-
-    func setCaptureActive(_ isActive: Bool) {
-        isCaptureActive = isActive
-    }
-
-    /// Tries to create the event tap again, e.g. after Accessibility was granted while the app was running.
-    /// On success the fallback monitors are removed. Returns whether keys can now be captured exclusively.
-    @discardableResult
-    func enableExclusiveCaptureIfPossible() -> Bool {
-        guard !hasExclusiveCapture else { return true }
-        guard setupEventTap() else { return false }
-
-        hasExclusiveCapture = true
-        if let fallbackGlobalMonitor {
-            NSEvent.removeMonitor(fallbackGlobalMonitor)
-            self.fallbackGlobalMonitor = nil
-        }
-        if let fallbackLocalMonitor {
-            NSEvent.removeMonitor(fallbackLocalMonitor)
-            self.fallbackLocalMonitor = nil
-        }
-        return true
+    init(
+        installTap: @escaping (EscapeKeyMonitor) -> Removal? = EscapeKeyMonitor.setupEventTap,
+        installFallback: @escaping (EscapeKeyMonitor) -> Removal = EscapeKeyMonitor.setupFallback
+    ) {
+        self.installTap = installTap
+        self.installFallback = installFallback
     }
 
     deinit {
-        teardownEventTap()
+        stop()
+    }
 
-        if let fallbackGlobalMonitor {
-            NSEvent.removeMonitor(fallbackGlobalMonitor)
-        }
-        if let fallbackLocalMonitor {
-            NSEvent.removeMonitor(fallbackLocalMonitor)
+    /// A real session always enters .starting before .recording. Keep Escape available through transcription.
+    func update(for phase: DictationPhase) {
+        switch phase {
+        case .starting:
+            guard removeTap == nil, removeFallback == nil else { return }
+            removeTap = installTap(self)
+            if removeTap == nil { removeFallback = installFallback(self) }
+        case .recording:
+            retryExclusiveCapture()
+        case .transcribing:
+            break
+        case .idle:
+            stop()
         }
     }
 
-    private func setupEventTap() -> Bool {
+    /// Upgrade an active fallback after a permission grant. A grant while idle must never start a listener.
+    func retryExclusiveCapture() {
+        guard let removeFallback, let removal = installTap(self) else { return }
+        removeTap = removal
+        self.removeFallback = nil
+        removeFallback()
+    }
+
+    private func stop() {
+        removeTap?()
+        removeTap = nil
+        eventTap = nil
+        removeFallback?()
+        removeFallback = nil
+    }
+
+    /// Without exclusive capture, keys can also reach the focused app.
+    private static func setupFallback(_ monitor: EscapeKeyMonitor) -> Removal {
+        // Global events are delivered asynchronously. A queued event must not affect the next session.
+        var installed = true
+        let handle: (NSEvent) -> Void = { [weak monitor] event in
+            guard installed else { return }
+            monitor?.handleKeyDown(event.keyCode, isRepeat: event.isARepeat)
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown], handler: handle)
+        let local = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            handle(event)
+            return event
+        }
+        return {
+            installed = false
+            if let global { NSEvent.removeMonitor(global) }
+            if let local { NSEvent.removeMonitor(local) }
+        }
+    }
+
+    private static func setupEventTap(_ monitor: EscapeKeyMonitor) -> Removal? {
         let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-        let userInfo = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        let userInfo = UnsafeMutableRawPointer(Unmanaged.passUnretained(monitor).toOpaque())
 
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -82,34 +99,22 @@ final class EscapeKeyMonitor {
             },
             userInfo: userInfo
         ) else {
-            return false
+            return nil
         }
 
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
-            return false
+            return nil
         }
 
-        eventTap = tap
-        runLoopSource = source
+        monitor.eventTap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        return true
-    }
-
-    private func teardownEventTap() {
-        if let eventTap {
-            CGEvent.tapEnable(tap: eventTap, enable: false)
+        return {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFMachPortInvalidate(tap)
         }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        }
-        if let eventTap {
-            CFMachPortInvalidate(eventTap)
-        }
-
-        runLoopSource = nil
-        eventTap = nil
     }
 
     private func handleEventTap(eventType: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -120,43 +125,28 @@ final class EscapeKeyMonitor {
             return Unmanaged.passUnretained(event)
         }
 
-        guard eventType == .keyDown else {
-            return Unmanaged.passUnretained(event)
-        }
-        guard isCaptureActive else {
+        guard hasExclusiveCapture, eventType == .keyDown else {
             return Unmanaged.passUnretained(event)
         }
 
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-        let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-
-        if keyCode == CGKeyCode(kVK_Escape) {
-            guard !isAutoRepeat else { return nil }
-            onEscapePressed?()
-            return nil
-        }
-
-        if keyCode == CGKeyCode(kVK_Return) || keyCode == CGKeyCode(kVK_ANSI_KeypadEnter) {
-            guard !isAutoRepeat else { return nil }
-            onReturnPressed?()
-            return nil
-        }
-
-        return Unmanaged.passUnretained(event)
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        return handleKeyDown(keyCode, isRepeat: isRepeat) ? nil : Unmanaged.passUnretained(event)
     }
 
-    private func handleFallback(_ event: NSEvent) {
-        guard isCaptureActive, !event.isARepeat else {
-            return
+    /// Whether to suppress this key in the focused app. Escape may tear down the tap synchronously.
+    @discardableResult
+    func handleKeyDown(_ keyCode: CGKeyCode, isRepeat: Bool) -> Bool {
+        let exclusive = hasExclusiveCapture
+        guard exclusive || removeFallback != nil else { return false }
+        switch Int(keyCode) {
+        case kVK_Escape:
+            if !isRepeat { onEscapePressed?() }
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if !isRepeat { onReturnPressed?() }
+        default:
+            return false
         }
-
-        if event.keyCode == UInt16(kVK_Escape) {
-            onEscapePressed?()
-            return
-        }
-
-        if event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
-            onReturnPressed?()
-        }
+        return exclusive
     }
 }

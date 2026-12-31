@@ -54,8 +54,7 @@ struct SettingsDraft: Equatable {
 final class AppState {
     private(set) var phase: DictationPhase = .idle {
         didSet {
-            // Escape cancels and Return finishes while dictation is in progress.
-            escapeKeyMonitor.setCaptureActive(phase != .idle)
+            escapeKeyMonitor.update(for: phase)
         }
     }
     private(set) var statusMessage = "Ready"
@@ -180,7 +179,6 @@ final class AppState {
     @ObservationIgnored private var accessibilityPermissionTask: Task<Void, Never>?
     @ObservationIgnored private var accessibilityStartupTask: Task<Void, Never>?
     @ObservationIgnored private var startupAccessibilityCheckDidRun = false
-    @ObservationIgnored private var isWaitingForAccessibilityGrant = false
     @ObservationIgnored private var silenceDetector = SilenceDetector()
     @ObservationIgnored private var inputDeviceName = ""
     /// The last app other than this one to become active, so popover actions can paste back into it.
@@ -624,10 +622,6 @@ final class AppState {
         liveText = ""
         phase = .recording
         statusMessage = "Recording..."
-        // Accessibility may have been granted since launch; try for system-wide Return/Escape again.
-        if !escapeKeyMonitor.hasExclusiveCapture {
-            escapeKeyMonitor.enableExclusiveCaptureIfPossible()
-        }
         recordingOverlay.showListening(
             startedAt: startedAt,
             hints: ListeningHints(
@@ -995,7 +989,6 @@ final class AppState {
     }
 
     private func monitorAccessibilityPermissionUntilGranted() {
-        isWaitingForAccessibilityGrant = true
         accessibilityPermissionTask?.cancel()
         accessibilityPermissionTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1009,40 +1002,15 @@ final class AppState {
         }
     }
 
-    /// Creates the key-capture event tap now that it is allowed. Relaunches only if that still fails.
     private func handleAccessibilityGranted() {
         hasAccessibilityPermission = true
-        guard isWaitingForAccessibilityGrant || !escapeKeyMonitor.hasExclusiveCapture else { return }
-        isWaitingForAccessibilityGrant = false
         accessibilityPermissionTask?.cancel()
 
-        if escapeKeyMonitor.enableExclusiveCaptureIfPossible() {
+        // Retry in place without interrupting dictation. Each new session also starts with a fresh attempt.
+        escapeKeyMonitor.retryExclusiveCapture()
+        if phase == .idle {
             clearError()
             statusMessage = "Accessibility enabled."
-            return
-        }
-
-        relaunchApp()
-    }
-
-    private func relaunchApp() {
-        clearError()
-        statusMessage = "Accessibility enabled. Restarting..."
-
-        let process = Process()
-        let bundleURL = Bundle.main.bundleURL
-        if bundleURL.pathExtension == "app" {
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            process.arguments = ["-n", bundleURL.path]
-        } else {
-            process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-        }
-
-        do {
-            try process.run()
-            NSApp.terminate(nil)
-        } catch {
-            setError("Accessibility enabled. Please restart the app manually. \(error.localizedDescription)")
         }
     }
 

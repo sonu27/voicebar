@@ -2,20 +2,24 @@ import AppKit
 import Observation
 import SwiftUI
 
-private enum OverlayLayout {
+enum OverlayLayout {
     static let listeningWidth: CGFloat = 560
     /// Twelve lines at 16 pt each with 3 pt between lines.
     static let transcriptHeight: CGFloat = 225
     static let inspectorHeight: CGFloat = 134
     static let noticeWidth: CGFloat = 340
     static let compactWidth: CGFloat = 220
-    /// The panel is a fixed transparent canvas; the card sits at its bottom edge and grows upwards,
-    /// so changing state never needs a window resize and the card's bottom edge never moves.
-    static let canvasSize = NSSize(width: listeningWidth + 2 * shadowMargin, height: transcriptHeight + inspectorHeight + 184)
-    /// Room around the card for its shadow.
-    static let shadowMargin: CGFloat = 20
-    static let bottomInset: CGFloat = 18 - shadowMargin
     static let cornerRadius: CGFloat = 14
+
+    /// Keep the bottom edge stationary as the live preview or Context grows upwards.
+    static func panelFrame(for card: CGSize, in visibleFrame: CGRect) -> CGRect? {
+        guard card.width.isFinite, card.height.isFinite, card.width > 0, card.height > 0 else { return nil }
+        let width = ceil(card.width)
+        return CGRect(
+            x: visibleFrame.midX - width / 2, y: visibleFrame.minY + 18,
+            width: width, height: ceil(card.height)
+        )
+    }
 }
 
 /// What the listening card's footer offers.
@@ -36,7 +40,8 @@ final class RecordingOverlayController {
     private let model: RecordingOverlayModel
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
-    private var mouseMonitors: [Any] = []
+    private var resizeTask: Task<Void, Never>?
+    private var presentationScreen: NSScreen?
 
     init(model: RecordingOverlayModel) {
         self.model = model
@@ -83,7 +88,9 @@ final class RecordingOverlayController {
 
     func hide() {
         dismissTask?.cancel()
-        stopTrackingMouse()
+        resizeTask?.cancel()
+        presentationScreen = nil
+        panel?.ignoresMouseEvents = true
         model.phase = .hidden
         model.liveText = ""
         model.silentDeviceName = nil
@@ -91,15 +98,17 @@ final class RecordingOverlayController {
     }
 
     private func present(_ phase: RecordingOverlayModel.Phase, autoHideAfter duration: Duration? = nil) {
-        ensurePanel()
         dismissTask?.cancel()
+        resizeTask?.cancel()
         model.phase = phase
-        showPanel()
-        if case .listening = phase {
-            startTrackingMouse()
-        } else {
-            stopTrackingMouse()
+        presentationScreen = preferredScreen()
+        guard presentationScreen != nil else { return }
+        let panel = ensurePanel()
+        panel.ignoresMouseEvents = true
+        if let content = panel.contentView {
+            resizePanel(to: content.fittingSize)
         }
+        panel.orderFrontRegardless()
 
         guard let duration else { return }
         dismissTask = Task { [weak self] in
@@ -109,25 +118,31 @@ final class RecordingOverlayController {
         }
     }
 
-    private func ensurePanel() {
-        guard panel == nil else { return }
+    private func ensurePanel() -> NSPanel {
+        if let panel { return panel }
 
         let panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: OverlayLayout.canvasSize),
+            contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
         )
-        panel.contentView = FirstClickHostingView(rootView: RecordingOverlayView(
+        let card = RecordingOverlayView(
             model: model,
             onInsert: { [weak self] in self?.onInsert?() },
-            onCancel: { [weak self] in self?.onCancel?() },
-            onCardResize: { [weak self] in self?.updateMouseInteractivity() }
-        ))
-        panel.acceptsMouseMovedEvents = true
+            onCancel: { [weak self] in self?.onCancel?() }
+        )
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { [weak self] size in
+            self?.scheduleResize(to: size)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        let hosting = FirstClickHostingView(rootView: card)
+        hosting.sizingOptions = [.intrinsicContentSize]
+        panel.contentView = hosting
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = false
+        // AppKit draws the shadow outside the window, leaving the area around the card click-through.
+        panel.hasShadow = true
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
@@ -138,55 +153,26 @@ final class RecordingOverlayController {
         panel.orderOut(nil)
 
         self.panel = panel
+        return panel
     }
 
-    private func showPanel() {
-        guard let panel, let screen = preferredScreen() else { return }
-        let visibleFrame = screen.visibleFrame
-        let origin = NSPoint(
-            x: visibleFrame.midX - (OverlayLayout.canvasSize.width / 2),
-            y: visibleFrame.minY + OverlayLayout.bottomInset
-        )
-        panel.setFrame(NSRect(origin: origin, size: OverlayLayout.canvasSize), display: false)
-        panel.orderFrontRegardless()
-    }
-
-    // MARK: Clicks
-
-    /// The panel is a large transparent canvas, so it ignores the mouse except while the pointer is over the
-    /// card; otherwise it would block clicks meant for the app underneath. Watching mouse movement needs no
-    /// permission, unlike watching keys.
-    private func startTrackingMouse() {
-        guard mouseMonitors.isEmpty else { return }
-        updateMouseInteractivity()
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateMouseInteractivity() }
-        }) {
-            mouseMonitors.append(global)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved], handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.updateMouseInteractivity() }
-            return event
-        }) {
-            mouseMonitors.append(local)
+    /// Resize after SwiftUI layout and discard measurements superseded by another layout or presentation.
+    private func scheduleResize(to size: CGSize) {
+        resizeTask?.cancel()
+        resizeTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            self?.resizePanel(to: size)
         }
     }
 
-    private func stopTrackingMouse() {
-        mouseMonitors.forEach(NSEvent.removeMonitor)
-        mouseMonitors.removeAll()
-        panel?.ignoresMouseEvents = true
-    }
-
-    private func updateMouseInteractivity() {
-        guard let panel, case .listening = model.phase else { return }
-        let mouse = NSEvent.mouseLocation
-        // `cardFrame` is in SwiftUI's top-left-origin coordinates within the panel.
-        let local = NSPoint(x: mouse.x - panel.frame.minX, y: panel.frame.maxY - mouse.y)
-        let isOverCard = model.cardFrame.contains(local)
-        if panel.ignoresMouseEvents == isOverCard {
-            panel.ignoresMouseEvents = !isOverCard
+    private func resizePanel(to size: CGSize) {
+        guard let panel, let screen = presentationScreen,
+              let frame = OverlayLayout.panelFrame(for: size, in: screen.visibleFrame) else { return }
+        if panel.frame != frame {
+            panel.setFrame(frame, display: true)
+            panel.invalidateShadow()
         }
+        panel.ignoresMouseEvents = !model.phase.acceptsClicks
     }
 
     private func preferredScreen() -> NSScreen? {
@@ -207,6 +193,11 @@ final class RecordingOverlayModel {
         case transcribing(engineName: String)
         case message(String)
         case error(title: String, detail: String)
+
+        var acceptsClicks: Bool {
+            if case .listening = self { return true }
+            return false
+        }
     }
 
     var phase: Phase = .hidden {
@@ -225,8 +216,6 @@ final class RecordingOverlayModel {
     var liveText = ""
     /// Set when nothing has been heard from this input device since recording began.
     var silentDeviceName: String?
-    /// Where the card is drawn, so the panel only takes clicks over it.
-    @ObservationIgnored var cardFrame: CGRect = .zero
 
     init(inspectorExpanded: Bool = false, onExpansionChange: @escaping (Bool) -> Void = { _ in }) {
         self.inspectorExpanded = inspectorExpanded
@@ -239,41 +228,19 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-private struct CardFrameKey: PreferenceKey {
-    static let defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        if next != .zero { value = next }
-    }
-}
-
 struct RecordingOverlayView: View {
     let model: RecordingOverlayModel
     var onInsert: () -> Void = {}
     var onCancel: () -> Void = {}
-    var onCardResize: () -> Void = {}
 
     var body: some View {
-        VStack {
-            Spacer(minLength: 0)
-            card
-                .background(GeometryReader { proxy in
-                    Color.clear.preference(key: CardFrameKey.self, value: proxy.frame(in: .named("canvas")))
-                })
-                .padding(.bottom, OverlayLayout.shadowMargin)
-        }
-        .frame(width: OverlayLayout.canvasSize.width, height: OverlayLayout.canvasSize.height)
-        .coordinateSpace(name: "canvas")
-        .onPreferenceChange(CardFrameKey.self) { frame in
-            MainActor.assumeIsolated {
-                model.cardFrame = frame
-                onCardResize()
-            }
-        }
-        .animation(.snappy(duration: 0.2), value: model.phase)
-        .animation(.snappy(duration: 0.2), value: model.liveText.isEmpty)
-        .animation(.snappy(duration: 0.2), value: model.silentDeviceName)
-        .environment(\.colorScheme, .dark)
+        card
+            // Measure independently of the previous window size, including when content shrinks.
+            .fixedSize()
+            .animation(.snappy(duration: 0.2), value: model.phase)
+            .animation(.snappy(duration: 0.2), value: model.liveText.isEmpty)
+            .animation(.snappy(duration: 0.2), value: model.silentDeviceName)
+            .environment(\.colorScheme, .dark)
     }
 
     @ViewBuilder
@@ -491,7 +458,6 @@ private extension View {
                 RoundedRectangle(cornerRadius: OverlayLayout.cornerRadius, style: .continuous)
                     .strokeBorder(Theme.border, lineWidth: 0.5)
             )
-            .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
     }
 }

@@ -121,6 +121,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 ## 🔒 Privacy and storage
 
 - **API keys** live in separate macOS Keychain entries. VoiceBar reads a key when you use that engine for dictation or open its settings. Apple On-Device needs neither key.
+- **Keyboard and mouse** — While idle, VoiceBar keeps your chosen shortcut registered with macOS. It listens for general key-down events only from the start of dictation through transcription and insertion, to handle Escape and Return. The overlay checks the pointer position to choose a display when it appears and doesn't track mouse movement across apps.
 - **Audio** stays local with Apple. VoiceBar deletes temporary OpenAI recordings after the request or cancellation. Cancelling a cloud dictation discards the result but cannot recall data already sent.
 - **Vocabulary** lives in local preferences. The dictionary and learning library can contain private names. The library stores words and counts without keeping entire transcripts.
 - **The last transcript** stays in memory until replaced or you quit. VoiceBar pastes with ⌘V and restores your previous clipboard if it hasn’t changed. Clipboard managers may retain the text.
@@ -139,6 +140,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 | --- | --- |
 | VoiceBar reports a paste failure | Press <kbd>⌘</kbd> + <kbd>V</kbd> to paste the transcript it left on your clipboard. |
 | Automatic paste isn’t working | Check **Settings → Shortcut → Accessibility**. If needed, choose **Open System Settings…** and enable **VoiceBar**. Return to VoiceBar and look for **Granted**. |
+| Escape and Return labels are missing | Use the overlay buttons. VoiceBar retries keyboard capture on the next dictation. If the labels are still missing after you grant access, quit and reopen VoiceBar. |
 | No microphone activity | Check **System Settings → Sound → Input** and **Privacy & Security → Microphone**. |
 | Shortcut already in use | Record a different combination with Control, Option or Command, or use a function key. |
 | Apple On-Device isn’t ready | Check macOS and language support, then connect to the internet for the initial download. |
