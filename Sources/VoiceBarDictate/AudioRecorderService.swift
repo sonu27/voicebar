@@ -232,15 +232,6 @@ final class RecordingSink: @unchecked Sendable {
         bufferHandler = handler
     }
 
-    func detachBufferHandler() {
-        lock.lock()
-        defer { lock.unlock() }
-
-        bufferHandler = nil
-        holdsBuffers = false
-        heldBuffers.removeAll()
-    }
-
     /// Releases the file so AVAudioFile finalizes it, and returns its URL.
     func finishFile() -> URL? {
         lock.lock()

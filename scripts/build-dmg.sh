@@ -10,34 +10,16 @@ VOL_NAME="${VOL_NAME:-${APP_NAME}}"
 
 mkdir -p "${DIST_DIR}"
 
-if [[ "${STAGING_DIR:-}" == "" ]]; then
-  STAGING_DIR="$(mktemp -d "${DIST_DIR}/dmg-staging.XXXXXX")"
-  CLEANUP_STAGING_DIR=1
-else
-  CLEANUP_STAGING_DIR=0
-fi
-
-cleanup() {
-  if [[ "${CLEANUP_STAGING_DIR}" == "1" && -d "${STAGING_DIR}" ]]; then
-    rm -rf "${STAGING_DIR}"
-  fi
-}
-trap cleanup EXIT
-
 if [[ ! -d "${APP_DIR}" ]]; then
   echo "App bundle not found: ${APP_DIR}" >&2
   echo "Build it first with ./scripts/build-app-bundle.sh" >&2
   exit 1
 fi
 
-mkdir -p "${STAGING_DIR}"
+STAGING_DIR="$(mktemp -d "${DIST_DIR}/dmg-staging.XXXXXX")"
+trap 'rm -rf "${STAGING_DIR:?}"' EXIT
 
-STAGING_APP_DIR="${STAGING_DIR}/${APP_NAME}.app"
-if [[ -e "${STAGING_APP_DIR}" ]]; then
-  rm -rf "${STAGING_APP_DIR}"
-fi
-
-cp -R "${APP_DIR}" "${STAGING_APP_DIR}"
+cp -R "${APP_DIR}" "${STAGING_DIR}/${APP_NAME}.app"
 ln -sfn /Applications "${STAGING_DIR}/Applications"
 
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"

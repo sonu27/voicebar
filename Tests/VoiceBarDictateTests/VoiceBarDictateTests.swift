@@ -88,7 +88,6 @@ struct HotkeyTests {
     @Test func defaultIsControlOptionSpace() {
         #expect(Hotkey.default.displayString == "Control + Option + Space")
         #expect(Hotkey.default.keyCode == UInt32(kVK_Space))
-        #expect(Hotkey.default.menuKeyboardShortcut != nil)
     }
 
     @Test func recordsLetterWithModifiers() throws {
@@ -107,7 +106,6 @@ struct HotkeyTests {
     @Test func allowsBareFunctionKey() throws {
         let hotkey = try Hotkey.make(keyCode: UInt16(kVK_F5), modifiers: [], characters: nil).get()
         #expect(hotkey.displayString == "F5")
-        #expect(hotkey.menuKeyboardShortcut == nil)
     }
 }
 

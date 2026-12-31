@@ -91,7 +91,6 @@ final class AppState {
     var isRecording: Bool { phase == .recording }
     var isTranscribing: Bool { phase == .transcribing }
     var canChangeModel: Bool { phase == .idle }
-    var hotkeyHint: String { hotkey.displayString }
 
     var isUsingDotEnvAPIKey: Bool {
         settingsStore.isUsingDotEnvAPIKey

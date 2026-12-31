@@ -31,12 +31,7 @@ extension EnvironmentValues {
 /// What `AppState` needs to know about the menu bar panel, without depending on the controller.
 @MainActor
 enum MenuBarPanel {
-    fileprivate(set) static weak var window: NSWindow?
     fileprivate static var closeAction: (() -> Void)?
-
-    static func isPanel(_ window: NSWindow) -> Bool {
-        window === self.window
-    }
 
     static func close() {
         closeAction?()
@@ -205,7 +200,6 @@ final class StatusItemController: NSObject {
 
         self.panel = panel
         self.hostingController = hostingController
-        MenuBarPanel.window = panel
         return panel
     }
 

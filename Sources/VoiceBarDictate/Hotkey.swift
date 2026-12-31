@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import SwiftUI
 
 /// A global shortcut stored as a Carbon key code plus Carbon modifier mask.
 struct Hotkey: Codable, Equatable, Sendable {
@@ -38,25 +37,6 @@ struct Hotkey: Codable, Equatable, Sendable {
         if carbonModifiers & UInt32(cmdKey) != 0 { labels.append("⌘") }
         labels.append(keyLabel)
         return labels
-    }
-
-    /// The equivalent SwiftUI shortcut, used only to display the shortcut next to the menu item.
-    var menuKeyboardShortcut: KeyboardShortcut? {
-        let key: KeyEquivalent
-        if keyCode == UInt32(kVK_Space) {
-            key = .space
-        } else if keyLabel.count == 1, let character = keyLabel.lowercased().first {
-            key = KeyEquivalent(character)
-        } else {
-            return nil
-        }
-
-        var modifiers: SwiftUI.EventModifiers = []
-        if carbonModifiers & UInt32(controlKey) != 0 { modifiers.insert(.control) }
-        if carbonModifiers & UInt32(optionKey) != 0 { modifiers.insert(.option) }
-        if carbonModifiers & UInt32(shiftKey) != 0 { modifiers.insert(.shift) }
-        if carbonModifiers & UInt32(cmdKey) != 0 { modifiers.insert(.command) }
-        return KeyboardShortcut(key, modifiers: modifiers)
     }
 
     static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
