@@ -286,7 +286,7 @@ struct RecordingOverlayView: View {
                     .foregroundStyle(Theme.textPrimary)
                 ElapsedTimeText(since: startedAt)
                 Spacer(minLength: 8)
-                LevelBars(level: model.level, isSilent: model.silentDeviceName != nil)
+                RecordingMeter(model: model)
             }
 
             if !model.liveText.isEmpty {
@@ -368,6 +368,15 @@ struct RecordingOverlayView: View {
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+    }
+}
+
+/// Observe the 70 ms level updates here so they don't rebuild the transcript and context.
+private struct RecordingMeter: View {
+    let model: RecordingOverlayModel
+
+    var body: some View {
+        LevelBars(level: model.level, isSilent: model.silentDeviceName != nil)
     }
 }
 

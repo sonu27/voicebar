@@ -39,20 +39,13 @@ final class AudioRecorderService {
     ///   - writesFile: Encode audio to a temporary m4a file, returned by `stopRecording()`.
     ///   - buffersUntilHandlerAttached: Hold captured audio until `RecordingSink.attachBufferHandler(_:)` is called,
     ///     so nothing is lost while a live transcriber starts up.
-    func startRecording(writesFile: Bool, buffersUntilHandlerAttached: Bool = false) throws -> RecordingSink {
-        guard engine == nil else {
-            throw RecorderError.alreadyRecording
-        }
-
-        let engine: AVAudioEngine
-        let sink: RecordingSink
-        do {
-            (engine, sink) = try Self.startEngine(writesFile: writesFile, buffersUntilHandlerAttached: buffersUntilHandlerAttached)
-        } catch RecorderError.recordingFailed {
-            // Right after an input change or wake the HAL can hand a new engine a dead device ('!dev', 560227702);
-            // a second fresh engine picks up the current default.
-            Thread.sleep(forTimeInterval: 0.2)
-            (engine, sink) = try Self.startEngine(writesFile: writesFile, buffersUntilHandlerAttached: buffersUntilHandlerAttached)
+    ///   - retryIf: Check that the original shortcut press still wants to record after a retry delay.
+    func startRecording(
+        writesFile: Bool, buffersUntilHandlerAttached: Bool = false, retryIf: () -> Bool
+    ) async throws -> RecordingSink {
+        let (engine, sink) = try await Self.withInputRetry(ifCurrent: retryIf) {
+            guard self.engine == nil else { throw RecorderError.alreadyRecording }
+            return try Self.startEngine(writesFile: writesFile, buffersUntilHandlerAttached: buffersUntilHandlerAttached)
         }
 
         configurationObserver = NotificationCenter.default.addObserver(
@@ -69,6 +62,18 @@ final class AudioRecorderService {
         self.engine = engine
         self.sink = sink
         return sink
+    }
+
+    /// After wake or an input change macOS can return a stale device. Retry once without
+    /// blocking Escape, hold-to-talk release or the rest of the UI during the handover.
+    static func withInputRetry<T>(ifCurrent: () -> Bool, start: () throws -> T) async throws -> T {
+        do {
+            return try start()
+        } catch RecorderError.recordingFailed {
+            try await Task.sleep(for: .milliseconds(200))
+            guard ifCurrent() else { throw CancellationError() }
+            return try start()
+        }
     }
 
     private static func startEngine(
@@ -137,7 +142,8 @@ final class AudioRecorderService {
     }
 }
 
-/// Receives microphone buffers on the audio tap thread. Everything mutable is guarded by `lock`.
+/// Receives microphone buffers on the audio tap thread. `levelLock` protects the meter,
+/// and `lock` guards all remaining mutable state and serializes conversion and delivery.
 final class RecordingSink: @unchecked Sendable {
     typealias BufferHandler = @Sendable (AVAudioPCMBuffer) -> Void
 
@@ -159,6 +165,8 @@ final class RecordingSink: @unchecked Sendable {
     private let lock = NSLock()
     private var file: AVAudioFile?
     private let fileConverter: PCMConverter?
+    // Reading the meter on the main thread must never wait for conversion or file I/O.
+    private let levelLock = NSLock()
     private var level = 0.0
     private var bufferHandler: BufferHandler?
     private var holdsBuffers: Bool
@@ -195,11 +203,11 @@ final class RecordingSink: @unchecked Sendable {
 
     func process(_ buffer: AVAudioPCMBuffer) {
         let bufferLevel = Self.normalizedLevel(of: buffer)
+        levelLock.withLock { level = bufferLevel }
 
         lock.lock()
         defer { lock.unlock() }
 
-        level = bufferLevel
         if let file, let fileConverter, let converted = fileConverter.convert(buffer) {
             try? file.write(from: converted)
         }
@@ -243,9 +251,7 @@ final class RecordingSink: @unchecked Sendable {
     }
 
     var currentLevel: Double {
-        lock.lock()
-        defer { lock.unlock() }
-        return level
+        levelLock.withLock { level }
     }
 
     /// RMS of the first channel mapped from -50...0 dBFS to 0...1.

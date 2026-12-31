@@ -3,15 +3,25 @@ import Carbon
 import Foundation
 
 @MainActor
-struct TextInjector {
-    /// How long to wait for the target app to read the pasteboard before restoring the user's clipboard.
-    var restoreDelay: Duration = .milliseconds(600)
-    var authorizedTarget: () -> pid_t? = {
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              AppControlAccess.current().paste.includes(app.bundleIdentifier) else { return nil }
-        return app.processIdentifier
+final class TextInjector {
+    private let restoreDelay: Duration
+    private let authorizedTarget: () -> pid_t?
+    private let post: (CGEvent) -> Void
+    private var pendingRestore: Task<Void, Never>?
+
+    init(
+        restoreDelay: Duration = .milliseconds(600),
+        authorizedTarget: @escaping () -> pid_t? = {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  AppControlAccess.current().paste.includes(app.bundleIdentifier) else { return nil }
+            return app.processIdentifier
+        },
+        post: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    ) {
+        self.restoreDelay = restoreDelay
+        self.authorizedTarget = authorizedTarget
+        self.post = post
     }
-    var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
 
     /// Marker types from nspasteboard.org; clipboard managers skip items that carry them.
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
@@ -23,10 +33,18 @@ struct TextInjector {
         pasteboard.setString(text, forType: .string)
     }
 
-    /// Pastes `text` into the focused app with a synthetic Cmd+V, then puts the previous clipboard back.
-    func inject(text: String, into pasteboard: NSPasteboard = .general) async throws {
+    /// Return as soon as ⌘V is posted. Only another paste needs to wait for clipboard restoration.
+    func inject(
+        text: String, into pasteboard: NSPasteboard = .general, isCurrent: () -> Bool = { true }
+    ) async throws {
         // Check after focus has returned to the destination. Never prompt or steal focus during paste.
-        guard let target = authorizedTarget() else { throw TextInjectionError.pastePermissionMissing }
+        let target = authorizedTarget()
+
+        // Even a denied paste can trigger a manual clipboard copy. Protect the prior paste first.
+        await waitForRestore()
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+        guard let target else { throw TextInjectionError.pastePermissionMissing }
 
         guard
             let source = CGEventSource(stateID: .combinedSessionState),
@@ -53,12 +71,19 @@ struct TextInjector {
         post(commandVDown)
         post(commandVUp)
 
-        try? await Task.sleep(for: restoreDelay)
-
-        // Only restore if nothing else has written to the clipboard in the meantime.
-        if pasteboard.changeCount == injectedChangeCount {
-            snapshot.restore(to: pasteboard)
+        // A new recording can start while the destination app reads the pasteboard.
+        pendingRestore = Task { [weak self, restoreDelay] in
+            try? await Task.sleep(for: restoreDelay)
+            if pasteboard.changeCount == injectedChangeCount {
+                snapshot.restore(to: pasteboard)
+            }
+            self?.pendingRestore = nil
         }
+    }
+
+    func waitForRestore() async {
+        // Several pending requests can wake together. Recheck before starting the next one.
+        while let pendingRestore { await pendingRestore.value }
     }
 }
 

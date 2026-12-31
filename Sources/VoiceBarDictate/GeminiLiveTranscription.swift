@@ -165,13 +165,20 @@ final class GeminiLiveTranscription: LiveTranscriptionSession {
             try await socket.send(GeminiLiveWire.start)
             // Tap sizes vary by device. Send 100 ms of mono 16-bit PCM per message.
             let packetBytes = 1_600 * MemoryLayout<Int16>.size
-            var pending = Data()
+            // Keep just one packet. Removing prefixes from a growing Data slice can retain
+            // all the audio sent since the beginning of the session.
+            var pending = Data(capacity: packetBytes)
             for try await chunk in audio.stream {
-                pending.append(chunk)
-                while pending.count >= packetBytes {
+                var remaining = chunk
+                while !remaining.isEmpty {
                     try Task.checkCancellation()
-                    try await socket.send(GeminiLiveWire.audio(pending.prefix(packetBytes)))
-                    pending.removeFirst(packetBytes)
+                    let part = remaining.prefix(packetBytes - pending.count)
+                    pending.append(part)
+                    remaining = remaining.dropFirst(part.count)
+                    if pending.count == packetBytes {
+                        try await socket.send(GeminiLiveWire.audio(pending))
+                        pending.removeAll(keepingCapacity: true)
+                    }
                 }
             }
             if !pending.isEmpty {

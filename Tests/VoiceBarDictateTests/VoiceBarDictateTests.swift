@@ -165,6 +165,34 @@ struct SettingsStoreTests {
 
 @Suite("Audio pipeline")
 struct AudioPipelineTests {
+    @MainActor @Test func inputChangeRetriesOnce() async throws {
+        var attempts = 0
+        let result = try await AudioRecorderService.withInputRetry(ifCurrent: { true }) {
+            attempts += 1
+            if attempts == 1 { throw RecorderError.recordingFailed("Stale device") }
+            return "Started"
+        }
+        #expect(result == "Started")
+        #expect(attempts == 2)
+    }
+
+    @MainActor @Test func cancelledInputRetryDoesNotRestartTheMicrophone() async {
+        var attempts = 0
+        var current = true
+        do {
+            try await AudioRecorderService.withInputRetry(ifCurrent: { current }) {
+                attempts += 1
+                // Escape or a hotkey release needs the main actor while the retry waits.
+                Task { @MainActor in current = false }
+                throw RecorderError.recordingFailed("Stale device")
+            }
+            Issue.record("Unexpected recording")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(attempts == 1)
+    }
+
     private static func sineBuffer(format: AVAudioFormat, frames: AVAudioFrameCount, amplitude: Float = 0.5) -> AVAudioPCMBuffer {
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
         buffer.frameLength = frames
@@ -181,6 +209,28 @@ struct AudioPipelineTests {
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
         #expect(RecordingSink.normalizedLevel(of: Self.sineBuffer(format: format, frames: 4_800, amplitude: 0)) == 0)
         #expect(RecordingSink.normalizedLevel(of: Self.sineBuffer(format: format, frames: 4_800, amplitude: 1)) > 0.9)
+    }
+
+    @Test func meterRemainsReadableWhileAudioHandlerIsBusy() throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let sink = try RecordingSink(inputFormat: format, fileURL: nil, buffersUntilHandlerAttached: false)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        sink.attachBufferHandler { _ in
+            entered.signal()
+            #expect(release.wait(timeout: .now() + 2) == .success)
+        }
+        DispatchQueue.global().async {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+            sink.process(Self.sineBuffer(format: format, frames: 1_600))
+            done.signal()
+        }
+        try #require(entered.wait(timeout: .now() + 2) == .success)
+        let level = sink.currentLevel
+        release.signal()
+        #expect(done.wait(timeout: .now() + 2) == .success)
+        #expect(level > 0)
     }
 
     @Test func smoothingRisesFasterThanItFalls() {
@@ -316,6 +366,13 @@ struct LiveTextTailTests {
     @Test func longTextKeepsNewestWholeWords() {
         let text = "one two three four five six seven"
         #expect(DictationFormat.tail(text, maxCharacters: 12) == "…six seven")
+    }
+
+    @Test func tailRespectsCharacterBoundaries() {
+        let text = "Hi 👩🏽‍💻"
+        #expect(DictationFormat.tail(text, maxCharacters: 4) == text)
+        #expect(DictationFormat.tail(text, maxCharacters: 3) == "…👩🏽‍💻")
+        #expect(DictationFormat.tail("", maxCharacters: 0).isEmpty)
     }
 }
 

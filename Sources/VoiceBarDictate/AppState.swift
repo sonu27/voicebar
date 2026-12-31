@@ -180,7 +180,6 @@ final class AppState {
     @ObservationIgnored private var appleModelDownloadTask: Task<Void, Never>?
     @ObservationIgnored private var permissionRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var silenceDetector = SilenceDetector()
-    @ObservationIgnored private var inputDeviceName = ""
     /// The last app other than this one to become active, so popover actions can paste back into it.
     @ObservationIgnored private var previousApplication: NSRunningApplication?
     @ObservationIgnored private var appActivationObserver: NSObjectProtocol?
@@ -299,7 +298,8 @@ final class AppState {
     func pasteLastTranscript() {
         guard phase == .idle, !lastTranscript.isEmpty else { return }
         let text = lastTranscript
-        Task { await insert(text) }
+        let generation = startGeneration
+        Task { await insert(text, generation: generation) }
     }
 
     @discardableResult
@@ -537,9 +537,11 @@ final class AppState {
 
     private func handleInputInterrupted() {
         guard phase == .recording else { return }
+        let generation = startGeneration
         Task {
+            guard startGeneration == generation else { return }
             await stopAndTranscribe()
-            if errorMessage == nil {
+            if startGeneration == generation, errorMessage == nil {
                 statusMessage = "Audio input changed, so dictation stopped. \(statusMessage)"
             }
         }
@@ -603,10 +605,10 @@ final class AppState {
         do {
             switch selectedModel {
             case .gptTranscribe:
-                _ = try recorderService.startRecording(writesFile: true)
+                _ = try await recorderService.startRecording(writesFile: true, retryIf: { isCurrentStart(generation) })
                 activeRecording = .openAI(apiKey: key)
             case .gemini:
-                activeRecording = try startGeminiRecording(apiKey: key, language: language)
+                activeRecording = try await startGeminiRecording(apiKey: key, language: language, generation: generation)
             case .appleOnDevice:
                 guard #available(macOS 26.0, *) else { throw AppleTranscriptionError.unavailable }
                 guard let recording = try await startAppleRecording(language: language, generation: generation) else {
@@ -650,12 +652,19 @@ final class AppState {
         liveText = ""
     }
 
-    private func startGeminiRecording(apiKey: String, language: String) throws -> ActiveRecording {
+    /// Buffer the first words while the selected live transcriber prepares.
+    private func startLiveCapture(generation: Int) async throws -> RecordingSink {
+        try await recorderService.startRecording(
+            writesFile: false, buffersUntilHandlerAttached: true, retryIf: { isCurrentStart(generation) }
+        )
+    }
+
+    private func startGeminiRecording(apiKey: String, language: String, generation: Int) async throws -> ActiveRecording {
         let preferences = geminiPreferences
-        let hints = vocabularyLibrary.hints
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         lastGeminiContext = nil
-        let sink = try recorderService.startRecording(writesFile: false, buffersUntilHandlerAttached: true)
+        let sink = try await startLiveCapture(generation: generation)
+        let hints = vocabularyLibrary.hints
         let session = GeminiLiveTranscription(apiKey: apiKey, language: language)
         do {
             let handler = try session.start(
@@ -700,8 +709,7 @@ final class AppState {
         }
         guard isCurrentStart(generation) else { return nil }
 
-        // Start capture first and hold the audio, so the first words are not lost while the analyzer warms up.
-        let sink = try recorderService.startRecording(writesFile: false, buffersUntilHandlerAttached: true)
+        let sink = try await startLiveCapture(generation: generation)
         let session = AppleLiveTranscription(locale: locale)
         let startTask = Task { [weak self] in
             do {
@@ -726,6 +734,7 @@ final class AppState {
 
     private func stopAndTranscribe() async {
         guard phase == .recording, let recording = activeRecording else { return }
+        let generation = startGeneration
         activeRecording = nil
         endRecordingState()
         phase = .transcribing
@@ -734,8 +743,11 @@ final class AppState {
 
         let audioFileURL = recorderService.stopRecording()
         defer {
-            transcriptionTask = nil
-            phase = .idle
+            // Escape can release a queued paste while a previous clipboard restore is still pending.
+            if startGeneration == generation {
+                transcriptionTask = nil
+                phase = .idle
+            }
             if let audioFileURL {
                 try? FileManager.default.removeItem(at: audioFileURL)
             }
@@ -774,7 +786,7 @@ final class AppState {
         let normalizedText: String
         do {
             let transcript = try await task.value
-            guard !task.isCancelled else { throw CancellationError() }
+            guard !task.isCancelled, startGeneration == generation else { throw CancellationError() }
             normalizedText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {
             if error is CancellationError || task.isCancelled {
@@ -794,6 +806,11 @@ final class AppState {
             return
         }
 
+        // Allow Escape while waiting for focus or an earlier paste. Only remember completed
+        // dictations, including transcripts left on the clipboard for a manual paste.
+        transcriptionTask = nil
+        await insert(normalizedText, generation: generation)
+        guard startGeneration == generation else { return }
         lastTranscript = normalizedText
         lastTranscriptDate = Date()
         if vocabularyLibrary.enabled {
@@ -804,7 +821,6 @@ final class AppState {
             )
             settingsStore.vocabularyLibrary = vocabularyLibrary
         }
-        await insert(normalizedText)
     }
 
     private func failTranscription(_ detail: String) {
@@ -814,14 +830,18 @@ final class AppState {
 
     /// Pastes `text` into the frontmost app and reports the result in the overlay.
     /// If pasting is impossible, the transcript is left on the clipboard instead.
-    private func insert(_ text: String) async {
+    private func insert(_ text: String, generation: Int) async {
+        guard startGeneration == generation else { return }
         await focusPreviousApplicationIfNeeded()
-        // Clear the overlay as the text lands, rather than after the clipboard restore delay inside `inject`.
-        recordingOverlay.hide()
+        guard startGeneration == generation else { return }
         do {
-            try await textInjector.inject(text: text)
+            try await textInjector.inject(text: text, isCurrent: { startGeneration == generation })
+            recordingOverlay.hide()
             clearError()
             statusMessage = "Sent ⌘V to paste the transcript."
+        } catch is CancellationError {
+            // A cancelled dictation or superseded Paste again must leave the clipboard alone.
+            return
         } catch {
             // `inject` throws before it touches the clipboard, so put the transcript there for a manual paste.
             TextInjector.copyToClipboard(text)
@@ -860,24 +880,35 @@ final class AppState {
     }
 
     private func cancelTranscription() {
-        transcriptionTask?.cancel()
-        statusMessage = "Canceling..."
+        if let transcriptionTask {
+            transcriptionTask.cancel()
+            statusMessage = "Canceling..."
+            return
+        }
+        // Only a paste is outstanding. Release the shortcuts without waiting for the clipboard.
+        startGeneration &+= 1
+        phase = .idle
+        recordingOverlay.hide()
+        statusMessage = "Dictation canceled."
     }
 
     private func startRecordingLevelUpdates(startedAt: Date) {
         stopRecordingLevelUpdates()
         silenceDetector = SilenceDetector(startedAt: startedAt)
-        inputDeviceName = recorderService.defaultInputDeviceName ?? "your microphone"
 
         recordingLevelTask = Task { [weak self] in
+            var silentDeviceName: String?
             while !Task.isCancelled {
                 guard let self else { return }
                 let sample = recorderService.currentInputLevel()
                 recordingLevel = Self.smoothedLevel(previous: recordingLevel, next: sample)
                 let isSilent = silenceDetector.update(level: sample)
+                if isSilent, silentDeviceName == nil {
+                    silentDeviceName = recorderService.defaultInputDeviceName ?? "your microphone"
+                }
                 recordingOverlay.updateLevel(
                     recordingLevel,
-                    silentDeviceName: isSilent ? inputDeviceName : nil
+                    silentDeviceName: isSilent ? silentDeviceName : nil
                 )
                 try? await Task.sleep(for: .milliseconds(70))
             }

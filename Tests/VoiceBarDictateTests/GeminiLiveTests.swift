@@ -147,6 +147,36 @@ struct GeminiLiveTests {
         #expect(abs(sample - 8_192) < 4)
     }
 
+    @Test func irregularAudioChunksPreserveEverySampleAndFlushTheTail() async throws {
+        let socket = TestSocket()
+        let session = GeminiLiveTranscription(socket: socket, language: "")
+        let format = try #require(AVAudioFormat(
+            commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true
+        ))
+        let handler = try session.start(
+            inputFormat: format, onUpdate: { _ in }, onFailure: { _ in Issue.record("Unexpected failure") }
+        )
+        var expected = Data()
+        // Cross a boundary by one sample, then send several packets in a single tap.
+        for frames in [1_599, 2, 4_800, 1_365, 1_365, 1_365] {
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+            buffer.frameLength = buffer.frameCapacity
+            let samples = try #require(buffer.int16ChannelData?[0])
+            for index in 0..<frames { samples[index] = Int16(expected.count / 2 + index) }
+            expected.append(Data(bytes: samples, count: frames * 2))
+            handler(buffer)
+        }
+        _ = try await session.finish()
+        var received = Data()
+        for frame in socket.sent.dropFirst(2).dropLast() {
+            let payload = try #require(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [String: [String: [String: String]]])
+            let bytes = try #require(Data(base64Encoded: payload["realtimeInput"]?["audio"]?["data"] ?? ""))
+            #expect(bytes.count == min(3_200, expected.count - received.count))
+            received.append(bytes)
+        }
+        #expect(received == expected)
+    }
+
     @Test func silenceDoesNotPasteAPreview() async throws {
         let socket = TestSocket()
         socket.finalMessage = #"{"serverContent":{"inputTranscription":{}}}"#

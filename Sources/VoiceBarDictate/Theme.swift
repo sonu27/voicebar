@@ -185,8 +185,8 @@ enum DictationFormat {
     /// The end of `text`, cut at a word boundary and prefixed with "…" when longer than `maxCharacters`,
     /// so live text always shows the newest words.
     static func tail(_ text: String, maxCharacters: Int) -> String {
-        guard text.count > maxCharacters else { return text }
         let suffix = text.suffix(maxCharacters)
+        guard suffix.startIndex != text.startIndex else { return text }
         let trimmed = suffix.drop(while: { !$0.isWhitespace }).drop(while: { $0.isWhitespace })
         return "…" + (trimmed.isEmpty ? String(suffix) : String(trimmed))
     }
