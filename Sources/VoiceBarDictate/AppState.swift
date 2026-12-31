@@ -166,7 +166,7 @@ final class AppState {
     @ObservationIgnored private let transcriptionClient = OpenAITranscriptionClient()
     @ObservationIgnored private let textInjector = TextInjector()
     @ObservationIgnored private let hotkeyManager = HotkeyManager()
-    @ObservationIgnored private let escapeKeyMonitor = EscapeKeyMonitor()
+    @ObservationIgnored private let escapeKeyMonitor: EscapeKeyMonitor
     @ObservationIgnored private let recordingOverlay: RecordingOverlayController
 
     @ObservationIgnored private var recordingLevelTask: Task<Void, Never>?
@@ -194,6 +194,7 @@ final class AppState {
 
     init(settingsStore: SettingsStore = SettingsStore()) {
         self.settingsStore = settingsStore
+        self.escapeKeyMonitor = EscapeKeyMonitor(hotkeyManager: hotkeyManager)
         self.recordingOverlay = RecordingOverlayController(model: RecordingOverlayModel(
             inspectorExpanded: settingsStore.contextInspectorExpanded,
             onExpansionChange: { settingsStore.contextInspectorExpanded = $0 }
@@ -209,7 +210,7 @@ final class AppState {
         self.hotkey = settingsStore.hotkey
         self.hotkeyMode = settingsStore.hotkeyMode
 
-        // Carbon and the event tap deliver on the main thread, so handle them synchronously and in order.
+        // Carbon delivers shortcut events on the main thread. Handle them synchronously and in order.
         hotkeyManager.onHotKeyPressed = { [weak self] in
             MainActor.assumeIsolated { self?.handleHotkeyPressed() }
         }
@@ -622,11 +623,13 @@ final class AppState {
         liveText = ""
         phase = .recording
         statusMessage = "Recording..."
+        let releaseToInsert = hotkeyMode == .hold && isHoldingHotkey
         recordingOverlay.showListening(
             startedAt: startedAt,
             hints: ListeningHints(
-                releaseToInsert: hotkeyMode == .hold && isHoldingHotkey,
-                capturesKeys: escapeKeyMonitor.hasExclusiveCapture
+                releaseToInsert: releaseToInsert,
+                // Plain Escape won’t match while the user holds the shortcut’s modifiers.
+                shortcuts: releaseToInsert && hotkey.carbonModifiers != 0 ? [] : escapeKeyMonitor.registeredKeys
             ),
             isGemini: selectedModel == .gemini
         )
@@ -1006,8 +1009,6 @@ final class AppState {
         hasAccessibilityPermission = true
         accessibilityPermissionTask?.cancel()
 
-        // Retry in place without interrupting dictation. Each new session also starts with a fresh attempt.
-        escapeKeyMonitor.retryExclusiveCapture()
         if phase == .idle {
             clearError()
             statusMessage = "Accessibility enabled."

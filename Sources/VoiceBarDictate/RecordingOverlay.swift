@@ -26,9 +26,13 @@ enum OverlayLayout {
 struct ListeningHints: Equatable {
     /// Hold-to-talk started from the shortcut: letting go inserts.
     var releaseToInsert: Bool
-    /// Return and Escape are captured system-wide (needs Accessibility). When false, the footer shows plain
-    /// buttons instead of key labels, so it never suggests keys that won't work.
-    var capturesKeys: Bool
+    /// Only advertise shortcuts macOS actually assigned for this session.
+    var shortcuts: Set<DictationKey>
+
+    var insertLabel: String? {
+        if shortcuts.contains(.returnKey) { return "↩" }
+        return shortcuts.contains(.keypadEnter) ? "⌤" : nil
+    }
 }
 
 @MainActor
@@ -315,24 +319,25 @@ struct RecordingOverlayView: View {
                     .foregroundStyle(Theme.warningAccent)
                     .lineLimit(2)
                     .padding(.top, 8)
-            } else {
-                Divider()
-                    .overlay(Theme.divider)
-                    .padding(.top, 8)
-                HStack {
-                    if hints.releaseToInsert {
-                        Label("Release to insert", systemImage: "hand.raised")
-                            .padding(.vertical, 3)
-                    } else {
-                        HintButton(key: hints.capturesKeys ? "↩" : nil, title: "Insert", action: onInsert)
-                    }
-                    Spacer()
-                    HintButton(key: hints.capturesKeys ? "esc" : nil, title: "Cancel", action: onCancel)
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textTertiary)
-                .padding(.top, 4)
             }
+
+            // The warning must not hide the only way to cancel while holding a modified shortcut.
+            Divider()
+                .overlay(Theme.divider)
+                .padding(.top, 8)
+            HStack {
+                if hints.releaseToInsert {
+                    Label("Release to insert", systemImage: "hand.raised")
+                        .padding(.vertical, 3)
+                } else {
+                    HintButton(key: hints.insertLabel, title: "Insert", action: onInsert)
+                }
+                Spacer()
+                HintButton(key: hints.shortcuts.contains(.escape) ? "esc" : nil, title: "Cancel", action: onCancel)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textTertiary)
+            .padding(.top, 4)
         }
     }
 

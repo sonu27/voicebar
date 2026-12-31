@@ -1,7 +1,7 @@
 import Carbon
 import Foundation
 
-/// Registers one global shortcut through Carbon and reports key-down and key-up (for hold-to-talk).
+/// Routes the configured shortcut and temporary dictation keys through one Carbon handler.
 /// Carbon delivers these events on the main thread.
 final class HotkeyManager {
     var onHotKeyPressed: (() -> Void)?
@@ -10,6 +10,8 @@ final class HotkeyManager {
     private let hotKeyID = EventHotKeyID(signature: fourCharCode(from: "VBDT"), id: 1)
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var nextID: UInt32 = 1
+    private var dictationHandlers: [UInt32: (Bool) -> Void] = [:]
 
     init() {
         installEventHandler()
@@ -47,6 +49,27 @@ final class HotkeyManager {
         }
     }
 
+    /// The main shortcut keeps its own registration and receives releases even during dictation.
+    func registerDictationKey(_ key: DictationKey, onChange: @escaping (Bool) -> Void) -> (() -> Void)? {
+        guard eventHandlerRef != nil else { return nil }
+        // Fresh IDs prevent late press/release events from reaching a subsequent session.
+        nextID &+= 1
+        if nextID <= hotKeyID.id { nextID = hotKeyID.id + 1 }
+        let id = nextID
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            key.keyCode, 0,
+            EventHotKeyID(signature: hotKeyID.signature, id: id),
+            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &ref
+        )
+        guard status == noErr, let ref else { return nil }
+        dictationHandlers[id] = onChange
+        return { [weak self] in
+            self?.dictationHandlers[id] = nil
+            UnregisterEventHotKey(ref)
+        }
+    }
+
     private func installEventHandler() {
         var eventTypes = [
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
@@ -77,8 +100,16 @@ final class HotkeyManager {
                     return result
                 }
 
-                guard incomingID.id == manager.hotKeyID.id, incomingID.signature == manager.hotKeyID.signature else {
+                guard incomingID.signature == manager.hotKeyID.signature else {
                     return OSStatus(eventNotHandledErr)
+                }
+
+                if incomingID.id != manager.hotKeyID.id {
+                    guard let handler = manager.dictationHandlers[incomingID.id] else {
+                        return OSStatus(eventNotHandledErr)
+                    }
+                    handler(GetEventKind(eventRef) == UInt32(kEventHotKeyPressed))
+                    return noErr
                 }
 
                 switch GetEventKind(eventRef) {

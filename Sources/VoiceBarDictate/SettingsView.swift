@@ -306,9 +306,12 @@ struct SettingsView: View {
         } header: {
             Text("Shortcut")
         } footer: {
-            if appState.hasAccessibilityPermission {
-                footnote("While dictating, press Escape to cancel or Return to finish.")
+            if draft.hotkeyMode == .hold {
+                footnote("Release to insert. Click Cancel to discard while holding the shortcut.")
             } else {
+                footnote("Press Return or keypad Enter to insert. Press Escape to cancel. Use these keys without modifiers.")
+            }
+            if !appState.hasAccessibilityPermission {
                 footnote("Enable VoiceBar in Privacy & Security → Accessibility to paste transcripts and use automatic context.")
             }
         }

@@ -29,7 +29,7 @@
 ## 📋 Requirements
 
 - **macOS 14 or later** and a microphone. Apple On-Device requires **macOS 26 or later**, a supported Mac and a supported language.
-- **Permissions** — Microphone for recording and Accessibility for automatic paste, Return and Escape controls, and optional text context.
+- **Permissions** — Microphone for recording and Accessibility for automatic paste and optional text context.
 - **For cloud transcription** — Internet access and your own API key for the engine you choose. Provider charges may apply.
 
 ## ✨ Choose your engine
@@ -63,9 +63,9 @@ VoiceBar reuses the same preferences and Keychain entries. macOS also checks the
 | Action | How it works |
 | --- | --- |
 | Toggle (default) | Press the shortcut once to start and again to finish. |
-| Hold to talk | Choose **Settings → Shortcut → Behavior → Hold to talk**. Hold the shortcut to record and release to insert. |
+| Hold to talk | Choose **Settings → Shortcut → Behavior → Hold to talk**. Hold the shortcut to record and release to insert. To discard while holding modifiers, click **Cancel**. |
 | Change the shortcut | Click the key combination beside **Global Shortcut** in Settings and press a new one. |
-| Finish or cancel | Press <kbd>Return</kbd> to insert or <kbd>Esc</kbd> to discard. You can also click **Insert** or **Cancel**. |
+| Finish or cancel | Press <kbd>Return</kbd> or keypad <kbd>Enter</kbd> to insert, or <kbd>Esc</kbd> to discard. Use these keys without modifiers. You can also click **Insert** or **Cancel**. |
 | Review a long dictation | Scroll back in the live preview. It grows upwards from the bottom of the screen and follows new words. |
 | Reuse the last result | Click the waveform and choose **Copy** or **Paste again**. |
 | Switch engines | Open the menu bar panel between dictations. You can also start and stop recording there. |
@@ -121,7 +121,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 ## 🔒 Privacy and storage
 
 - **API keys** live in separate macOS Keychain entries. VoiceBar reads a key when you use that engine for dictation or open its settings. Apple On-Device needs neither key.
-- **Keyboard and mouse** — While idle, VoiceBar keeps your chosen shortcut registered with macOS. It listens for general key-down events only from the start of dictation through transcription and insertion, to handle Escape and Return. The overlay checks the pointer position to choose a display when it appears and doesn't track mouse movement across apps.
+- **Keyboard and mouse** — VoiceBar registers your chosen shortcut with macOS and adds plain Escape, Return and keypad Enter only during dictation. Modified combinations such as ⌘⌥Esc remain available to macOS. VoiceBar doesn't monitor general typing or mouse movement across apps. The overlay checks the pointer position when it appears to choose a display.
 - **Audio** stays local with Apple. VoiceBar deletes temporary OpenAI recordings after the request or cancellation. Cancelling a cloud dictation discards the result but cannot recall data already sent.
 - **Vocabulary** lives in local preferences. The dictionary and learning library can contain private names. The library stores words and counts without keeping entire transcripts.
 - **The last transcript** stays in memory until replaced or you quit. VoiceBar pastes with ⌘V and restores your previous clipboard if it hasn’t changed. Clipboard managers may retain the text.
@@ -140,7 +140,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 | --- | --- |
 | VoiceBar reports a paste failure | Press <kbd>⌘</kbd> + <kbd>V</kbd> to paste the transcript it left on your clipboard. |
 | Automatic paste isn’t working | Check **Settings → Shortcut → Accessibility**. If needed, choose **Open System Settings…** and enable **VoiceBar**. Return to VoiceBar and look for **Granted**. |
-| Escape and Return labels are missing | Use the overlay buttons. VoiceBar retries keyboard capture on the next dictation. If the labels are still missing after you grant access, quit and reopen VoiceBar. |
+| A shortcut label is missing | Another app may have reserved that key. Use the overlay buttons. VoiceBar retries each key on the next dictation. |
 | No microphone activity | Check **System Settings → Sound → Input** and **Privacy & Security → Microphone**. |
 | Shortcut already in use | Record a different combination with Control, Option or Command, or use a function key. |
 | Apple On-Device isn’t ready | Check macOS and language support, then connect to the internet for the initial download. |

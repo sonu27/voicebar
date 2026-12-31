@@ -18,7 +18,7 @@ struct GeminiLiveTests {
         }
 
         let model = makeModel()
-        let hints = ListeningHints(releaseToInsert: false, capturesKeys: true)
+        let hints = ListeningHints(releaseToInsert: false, shortcuts: Set(DictationKey.allCases))
         model.phase = .listening(startedAt: Date(), hints: hints, isGemini: true)
         #expect(model.showsInspector)
         #expect(!model.inspectorExpanded)

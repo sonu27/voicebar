@@ -18,7 +18,8 @@ enum DebugSnapshots {
     static func writeOverlayStates() {
         guard let directory else { return }
         let started = Date().addingTimeInterval(-7)
-        let keys = ListeningHints(releaseToInsert: false, capturesKeys: true)
+        let keys = ListeningHints(releaseToInsert: false, shortcuts: Set(DictationKey.allCases))
+        let hold = ListeningHints(releaseToInsert: true, shortcuts: [])
         let context = GeminiVocabulary(
             dictionary: ["Pedregal", "gRPC", "DoorDash"],
             learned: ["SwiftUI", "AppKit"],
@@ -30,7 +31,7 @@ enum DebugSnapshots {
         let samples: [(String, RecordingOverlayModel.Phase, Double, String, String?)] = [
             ("overlay-listening", .listening(startedAt: started, hints: keys), 0.8,
              "Could you check the PostgreSQL connection before the meet", nil),
-            ("overlay-hold", .listening(startedAt: started, hints: ListeningHints(releaseToInsert: true, capturesKeys: true)), 0.7, "", nil),
+            ("overlay-hold", .listening(startedAt: started, hints: hold), 0.7, "", nil),
             ("overlay-long", .listening(startedAt: started.addingTimeInterval(-95), hints: keys), 0.6,
              """
              So the plan is to finish the review first, and once that's done we can move the migration to Thursday. Let's send the summary to the whole team before lunch.
@@ -44,9 +45,10 @@ enum DebugSnapshots {
             ("overlay-overflow-updated", .listening(startedAt: started.addingTimeInterval(-180), hints: keys), 0.6,
              (1...24).map { "Line \($0) of the dictation." }.joined(separator: "\n"),
              nil),
-            ("overlay-no-keys", .listening(startedAt: started, hints: ListeningHints(releaseToInsert: false, capturesKeys: false)),
+            ("overlay-no-keys", .listening(startedAt: started, hints: ListeningHints(releaseToInsert: false, shortcuts: [])),
              0.7, "Could you check the PostgreSQL connection", nil),
             ("overlay-no-audio", .listening(startedAt: started, hints: keys), 0, "", "MacBook Pro Microphone"),
+            ("overlay-hold-no-audio", .listening(startedAt: started, hints: hold), 0, "", "MacBook Pro Microphone"),
             ("overlay-transcribing", .transcribing(engineName: "OpenAI"), 0, "", nil),
             ("overlay-error", .error(
                 title: "Couldn't paste the transcript",

@@ -26,7 +26,7 @@ struct RecordingOverlayTests {
 
     @Test func onlyTheListeningCardAcceptsClicks() {
         typealias Phase = RecordingOverlayModel.Phase
-        let hints = ListeningHints(releaseToInsert: false, capturesKeys: false)
+        let hints = ListeningHints(releaseToInsert: false, shortcuts: [])
         #expect(Phase.listening(startedAt: Date(), hints: hints).acceptsClicks)
         #expect(!Phase.transcribing(engineName: "Test").acceptsClicks)
         #expect(!Phase.message("Test").acceptsClicks)
