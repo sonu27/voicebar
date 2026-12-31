@@ -20,7 +20,6 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
     private let keychain: any KeychainAccess
-    private let legacyKeychain: any KeychainAccess
     private let apiKeyAccount = "openai.api.key"
     private let geminiKeyAccount = "gemini.api.key"
     private let dotEnvAPIKey: String?
@@ -40,12 +39,10 @@ final class SettingsStore {
     init(
         defaults: UserDefaults = SettingsStore.preferences(),
         keychain: any KeychainAccess = KeychainService(),
-        legacyKeychain: any KeychainAccess = KeychainService(service: KeychainService.legacyService),
         loadsDotEnv: Bool = SettingsStore.dotEnvEnabled
     ) {
         self.defaults = defaults
         self.keychain = keychain
-        self.legacyKeychain = legacyKeychain
         let envFile = loadsDotEnv && Self.dotEnvEnabled ? Self.findDotEnvFileURL() : nil
         self.dotEnvAPIKey = envFile.flatMap { DotEnv.value(for: "OPENAI_API_KEY", inFileAt: $0) }
         self.dotEnvGeminiKey = envFile.flatMap { DotEnv.value(for: "GEMINI_API_KEY", inFileAt: $0) }
@@ -195,7 +192,6 @@ final class SettingsStore {
         case .gemini: return isUsingDotEnvGeminiKey || keychain.contains(account: geminiKeyAccount)
         case .gptTranscribe:
             return isUsingDotEnvAPIKey || keychain.contains(account: apiKeyAccount)
-                || legacyKeychain.contains(account: apiKeyAccount)
         }
     }
 
@@ -207,7 +203,7 @@ final class SettingsStore {
         case .gemini:
             value = try dotEnvGeminiKey ?? keychain.read(account: geminiKeyAccount)
         case .gptTranscribe:
-            value = try dotEnvAPIKey ?? keychain.read(account: apiKeyAccount) ?? migrateLegacyAPIKey()
+            value = try dotEnvAPIKey ?? keychain.read(account: apiKeyAccount)
         }
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         loadedKeys[model] = trimmed
@@ -233,20 +229,6 @@ final class SettingsStore {
             }
             loadedKeys[model] = trimmed
         }
-    }
-
-    /// Moves a key saved under the old placeholder Keychain service to the current one.
-    private func migrateLegacyAPIKey() throws -> String? {
-        guard let legacyKey = try legacyKeychain.read(account: apiKeyAccount) else {
-            return nil
-        }
-        do {
-            try keychain.save(legacyKey, account: apiKeyAccount)
-            try? legacyKeychain.delete(account: apiKeyAccount)
-        } catch {
-            // Keep the legacy item so the key is not lost; it is still returned for this launch.
-        }
-        return legacyKey
     }
 
     /// Earlier versions stored the OpenAI model ID (e.g. `gpt-4o-mini-transcribe`) as the model setting.

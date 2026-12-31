@@ -32,7 +32,6 @@ struct KeychainTests {
     }
 
     private let current = Keychain()
-    private let legacy = Keychain()
     private let openAI = "openai.api.key"
     private let gemini = "gemini.api.key"
 
@@ -40,14 +39,12 @@ struct KeychainTests {
         SettingsStore(
             defaults: UserDefaults(suiteName: "VoiceBarTests.\(UUID().uuidString)")!,
             keychain: current,
-            legacyKeychain: legacy,
             loadsDotEnv: false
         )
     }
 
     @Test func retainsInstalledIdentity() {
         #expect(KeychainService.defaultService == "dev.arai.VoiceBarDictate")
-        #expect(KeychainService.legacyService == "com.codex.voicebardictate")
         #expect(SettingsStore.preferences(bundleIdentifier: KeychainService.defaultService) === UserDefaults.standard)
     }
 
@@ -59,7 +56,6 @@ struct KeychainTests {
         #expect(store.hasAPIKey(for: .appleOnDevice))
         #expect(try store.apiKey(for: .appleOnDevice).isEmpty)
         #expect(current.reads.isEmpty)
-        #expect(legacy.reads.isEmpty)
     }
 
     @Test func readsOnlyRequestedKeysAndPreservesUnopenedFields() throws {
@@ -79,15 +75,13 @@ struct KeychainTests {
         #expect(current.items[gemini] == nil)
     }
 
-    @Test func cancellationDoesNotTriggerMigrationOrClearASavedKey() throws {
+    @Test func cancellationDoesNotClearASavedKey() throws {
         let store = makeStore()
         current.items[openAI] = "existing"
-        legacy.items[openAI] = "older"
         current.denied = true
         #expect(throws: KeychainError.self) { try store.apiKey(for: .gptTranscribe) }
         try store.saveAPIKeys([.gptTranscribe: ""])
         #expect(current.writes.isEmpty)
-        #expect(legacy.reads.isEmpty)
         current.denied = false
         #expect(try store.apiKey(for: .gptTranscribe) == "existing")
     }
@@ -104,13 +98,17 @@ struct KeychainTests {
         #expect(current.items[gemini] == "edited")
     }
 
-    @Test func migratesLegacyKeyOnlyWhenOpenAIIsUsed() throws {
-        legacy.items[openAI] = "older"
+    @Test func clearedOpenAIKeyStaysEmptyAfterRelaunch() throws {
+        current.items[openAI] = "example"
         let store = makeStore()
-        #expect(store.hasAPIKey(for: .gptTranscribe))
-        #expect(current.items.isEmpty)
-        #expect(try store.apiKey(for: .gptTranscribe) == "older")
-        #expect(current.items[openAI] == "older")
-        #expect(legacy.items.isEmpty)
+        #expect(try store.apiKey(for: .gptTranscribe) == "example")
+        try store.saveAPIKeys([.gptTranscribe: ""])
+        #expect(!store.hasAPIKey(for: .gptTranscribe))
+        #expect(current.items[openAI] == nil)
+
+        let reopened = makeStore()
+        #expect(!reopened.hasAPIKey(for: .gptTranscribe))
+        #expect(try reopened.apiKey(for: .gptTranscribe).isEmpty)
+        #expect(current.writes == [openAI])
     }
 }

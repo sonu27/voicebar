@@ -117,4 +117,4 @@ NOTARY_ISSUER_ID=xxxx-xxxx \
 ## Upgrade behaviour
 
 - On first launch with a retired OpenAI model ID such as `gpt-4o-mini-transcribe`, VoiceBar switches to `gpt-transcribe` and shows a one-time notice.
-- When first read, an API key stored under the old `com.codex.voicebardictate` Keychain service migrates to `dev.arai.VoiceBarDictate`.
+- VoiceBar reads saved API keys only from the `dev.arai.VoiceBarDictate` Keychain service. If an OpenAI key is missing after upgrading, enter it again in Settings.

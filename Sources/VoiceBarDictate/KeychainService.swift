@@ -11,19 +11,11 @@ protocol KeychainAccess {
 struct KeychainService: KeychainAccess {
     /// Keep the original service and bundle identifier across app renames.
     static let defaultService = "dev.arai.VoiceBarDictate"
-    /// Placeholder service name used by earlier builds; items are migrated from it on first read.
-    static let legacyService = "com.codex.voicebardictate"
-
-    private let service: String
-
-    init(service: String = KeychainService.defaultService) {
-        self.service = service
-    }
 
     private func query(for account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: Self.defaultService,
             kSecAttrAccount as String: account
         ]
     }
