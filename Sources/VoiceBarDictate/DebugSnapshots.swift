@@ -52,7 +52,7 @@ enum DebugSnapshots {
             ("overlay-transcribing", .transcribing(engineName: "OpenAI"), 0, "", nil),
             ("overlay-error", .error(
                 title: "Couldn't paste the transcript",
-                detail: "Accessibility access is off. The transcript is on your clipboard. Press ⌘V to paste it."
+                detail: "\(TextInjectionError.pastePermissionMissing.localizedDescription) The transcript is on your clipboard. Press ⌘V to paste it."
             ), 0, "", nil),
             ("overlay-context-closed", listening, 0.7, preview, nil),
             ("overlay-context", listening, 0.7, preview, nil),

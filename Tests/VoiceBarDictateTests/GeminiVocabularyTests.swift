@@ -81,4 +81,46 @@ struct GeminiVocabularyTests {
         let context = await DictationContext.vocabulary(for: preferences, pid: nil)
         #expect(context == GeminiVocabulary(dictionary: ["PostgreSQL"], field: [], window: []))
     }
+
+    @MainActor
+    @Test func disabledOrDeniedContextSkipsReadingAndKeepsSavedVocabulary() async {
+        let hints = VocabularyHints(approved: ["SwiftUI"])
+        for enabled in [false, true] {
+            let preferences = GeminiPreferences(dictionary: "PostgreSQL", useField: enabled)
+            var checks = 0
+            let context = await DictationContext.vocabulary(
+                for: preferences, pid: 1, hints: hints,
+                canRead: { _ in
+                    checks += 1
+                    return false
+                },
+                readTerms: { _, _, _ in
+                    Issue.record("Read text without access")
+                    return GeminiVocabulary()
+                }
+            )
+            #expect(checks == (enabled ? 1 : 0))
+            #expect(context.terms == ["PostgreSQL", "SwiftUI"])
+        }
+    }
+
+    @MainActor
+    @Test func contextIsDiscardedIfFocusOrPermissionChangesDuringRead() async {
+        let preferences = GeminiPreferences(dictionary: "PostgreSQL", useWindow: true)
+        for stillAllowed in [true, false] {
+            var checks = 0
+            let context = await DictationContext.vocabulary(
+                for: preferences, pid: 1,
+                canRead: { _ in
+                    checks += 1
+                    return checks == 1 || stillAllowed
+                },
+                readTerms: { _, preferences, _ in
+                    preferences.vocabulary(window: ["SwiftUI"])
+                }
+            )
+            #expect(checks == 2)
+            #expect(context.terms == (stillAllowed ? ["PostgreSQL", "SwiftUI"] : ["PostgreSQL"]))
+        }
+    }
 }

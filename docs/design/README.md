@@ -19,8 +19,8 @@ and `Theme.swift`. Right-clicking the menu bar icon shows Settings and Quit.
 
 - The privacy caption follows the engine: "Audio stays on this Mac" for on-device,
   "Audio is sent to OpenAI · <model>" for OpenAI, and "Audio streams to Google · Gemini Live" for Gemini.
-- The popover shows at most one notice at a time, in this order: model download, Accessibility missing,
-  microphone denied, API key missing, on-device unavailable, other errors, one-off info (e.g. a retired
+- The popover shows at most one notice at a time, in this order: model download, app control missing,
+  microphone denied, API key missing, on-device unavailable, other errors, limited paste access, one-off info (e.g. a retired
   OpenAI model was replaced).
 - While the on-device model downloads, Start is dimmed but still clickable; clicking explains why it cannot
   start. The app never falls back to OpenAI on its own.

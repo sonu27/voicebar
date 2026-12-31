@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Carbon
 import Foundation
 
@@ -7,6 +6,12 @@ import Foundation
 struct TextInjector {
     /// How long to wait for the target app to read the pasteboard before restoring the user's clipboard.
     var restoreDelay: Duration = .milliseconds(600)
+    var authorizedTarget: () -> pid_t? = {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              AppControlAccess.current().paste.includes(app.bundleIdentifier) else { return nil }
+        return app.processIdentifier
+    }
+    var post: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
 
     /// Marker types from nspasteboard.org; clipboard managers skip items that carry them.
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
@@ -18,20 +23,10 @@ struct TextInjector {
         pasteboard.setString(text, forType: .string)
     }
 
-    func hasAccessibilityPermission(promptIfNeeded: Bool) -> Bool {
-        if promptIfNeeded {
-            let options = ["AXTrustedCheckOptionPrompt" as CFString: true] as CFDictionary
-            return AXIsProcessTrustedWithOptions(options)
-        }
-
-        return AXIsProcessTrusted()
-    }
-
     /// Pastes `text` into the focused app with a synthetic Cmd+V, then puts the previous clipboard back.
-    func inject(text: String) async throws {
-        guard hasAccessibilityPermission(promptIfNeeded: true) else {
-            throw TextInjectionError.accessibilityPermissionMissing
-        }
+    func inject(text: String, into pasteboard: NSPasteboard = .general) async throws {
+        // Check after focus has returned to the destination. Never prompt or steal focus during paste.
+        guard let target = authorizedTarget() else { throw TextInjectionError.pastePermissionMissing }
 
         guard
             let source = CGEventSource(stateID: .combinedSessionState),
@@ -41,8 +36,9 @@ struct TextInjector {
             throw TextInjectionError.eventCreationFailed
         }
 
-        let pasteboard = NSPasteboard.general
         let snapshot = PasteboardSnapshot(pasteboard: pasteboard)
+        // A clipboard provider can take time to supply its data. Never send ⌘V to a different app.
+        guard authorizedTarget() == target else { throw TextInjectionError.destinationChanged }
 
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -54,8 +50,8 @@ struct TextInjector {
 
         commandVDown.flags = .maskCommand
         commandVUp.flags = .maskCommand
-        commandVDown.post(tap: .cghidEventTap)
-        commandVUp.post(tap: .cghidEventTap)
+        post(commandVDown)
+        post(commandVUp)
 
         try? await Task.sleep(for: restoreDelay)
 
@@ -100,15 +96,18 @@ struct PasteboardSnapshot {
 }
 
 enum TextInjectionError: LocalizedError {
-    case accessibilityPermissionMissing
+    case pastePermissionMissing
+    case destinationChanged
     case eventCreationFailed
 
     var errorDescription: String? {
         switch self {
-        case .accessibilityPermissionMissing:
-            return "Accessibility permission is required to paste into other apps."
+        case .pastePermissionMissing:
+            return "VoiceBar can’t send ⌘V to this app."
+        case .destinationChanged:
+            return "The destination or its permission changed."
         case .eventCreationFailed:
-            return "Failed to synthesize Cmd+V key events."
+            return "VoiceBar couldn’t create the ⌘V shortcut."
         }
     }
 }

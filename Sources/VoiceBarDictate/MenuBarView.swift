@@ -246,13 +246,13 @@ private struct NoticeCard: View {
         switch notice {
         case .downloading(let progress, let languageName):
             DownloadCard(progress: progress, languageName: languageName)
-        case .accessibilityMissing:
+        case .pasteAccess:
             WarningCard(
-                message: "Accessibility access is off, so transcripts can't be pasted.",
+                message: AppControlSettings.current.pasteNotice(for: appState.appControl),
                 actionTitle: "Open System Settings",
                 action: {
                     MenuBarPanel.close()
-                    appState.openAccessibilitySettings()
+                    appState.openAppControlSettings()
                 }
             )
         case .microphoneDenied:

@@ -1,5 +1,5 @@
 import AppKit
-import ApplicationServices
+import AVFoundation
 import Foundation
 import Observation
 import Speech
@@ -16,7 +16,7 @@ enum DictationPhase: Equatable {
 /// The one notice the popover shows between the engine switch and the last transcript, highest priority first.
 enum PopoverNotice: Equatable {
     case downloading(progress: Double, languageName: String)
-    case accessibilityMissing
+    case pasteAccess
     case microphoneDenied
     case apiKeyMissing
     case onDeviceUnavailable
@@ -70,8 +70,9 @@ final class AppState {
     private(set) var recordingStartedAt: Date?
     /// Partial text from a live transcriber while recording.
     private(set) var liveText = ""
-    private(set) var hasAccessibilityPermission = AXIsProcessTrusted()
-    private(set) var isMicrophoneDenied = false
+    private(set) var appControl = AppControlAccess(canPostEvents: false, accessibility: .none)
+    private(set) var microphoneAccess: AVAuthorizationStatus = .notDetermined
+    var isMicrophoneDenied: Bool { microphoneAccess == .denied || microphoneAccess == .restricted }
     private(set) var infoMessage: String?
 
     private var isAPIKeyMissing = false
@@ -151,11 +152,12 @@ final class AppState {
         if model == .appleOnDevice, let progress = appleModelDownloadProgress {
             return .downloading(progress: progress, languageName: appleModelDownloadLanguageName)
         }
-        if !hasAccessibilityPermission { return .accessibilityMissing }
+        if !appControl.canPostEvents && appControl.accessibility == .none { return .pasteAccess }
         if isMicrophoneDenied { return .microphoneDenied }
         if isAPIKeyMissing { return .apiKeyMissing }
         if model == .appleOnDevice, !isOnDeviceSupported { return .onDeviceUnavailable }
         if let errorMessage { return .error(errorMessage) }
+        if appControl.paste != .all { return .pasteAccess }
         if let infoMessage { return .info(infoMessage) }
         return nil
     }
@@ -176,9 +178,7 @@ final class AppState {
     @ObservationIgnored private var isHoldingHotkey = false
     @ObservationIgnored private var recordingLevel = 0.0
     @ObservationIgnored private var appleModelDownloadTask: Task<Void, Never>?
-    @ObservationIgnored private var accessibilityPermissionTask: Task<Void, Never>?
-    @ObservationIgnored private var accessibilityStartupTask: Task<Void, Never>?
-    @ObservationIgnored private var startupAccessibilityCheckDidRun = false
+    @ObservationIgnored private var permissionRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var silenceDetector = SilenceDetector()
     @ObservationIgnored private var inputDeviceName = ""
     /// The last app other than this one to become active, so popover actions can paste back into it.
@@ -240,7 +240,7 @@ final class AppState {
         }
 
         syncLaunchAtLoginPreferenceAtStartup()
-        scheduleStartupAccessibilityCheck()
+        scheduleStartupPermissionCheck()
 
         if model == .appleOnDevice {
             prepareAppleModelIfNeeded()
@@ -267,8 +267,8 @@ final class AppState {
 
     /// Re-reads permission states that can change in System Settings while the app runs.
     func refreshPermissions() {
-        hasAccessibilityPermission = textInjector.hasAccessibilityPermission(promptIfNeeded: false)
-        isMicrophoneDenied = recorderService.isPermissionDenied
+        appControl = .current()
+        microphoneAccess = recorderService.microphoneAccess
     }
 
     func dismissError() {
@@ -279,9 +279,11 @@ final class AppState {
         infoMessage = nil
     }
 
-    func openAccessibilitySettings() {
-        openPrivacySettings(anchor: "Privacy_Accessibility")
-        monitorAccessibilityPermissionUntilGranted()
+    func openAppControlSettings() {
+        if !NSWorkspace.shared.open(AppControlSettings.current.url) {
+            openPrivacySettings(anchor: "Privacy_Accessibility")
+        }
+        watchPermissionChanges()
     }
 
     func openMicrophoneSettings() {
@@ -591,7 +593,7 @@ final class AppState {
         }
 
         let microphonePermission = await recorderService.requestPermission()
-        isMicrophoneDenied = recorderService.isPermissionDenied
+        microphoneAccess = recorderService.microphoneAccess
         guard isCurrentStart(generation) else { return }
         guard microphonePermission else {
             failStart("Microphone permission is not granted. Enable it in System Settings > Privacy & Security > Microphone.")
@@ -819,15 +821,18 @@ final class AppState {
         do {
             try await textInjector.inject(text: text)
             clearError()
-            statusMessage = "Transcribed and pasted."
+            statusMessage = "Sent ⌘V to paste the transcript."
         } catch {
             // `inject` throws before it touches the clipboard, so put the transcript there for a manual paste.
             TextInjector.copyToClipboard(text)
             refreshPermissions()
-            let reason = (error as? TextInjectionError) == .accessibilityPermissionMissing
-                ? "Accessibility access is off."
-                : "macOS didn't accept the paste."
-            setError("Transcribed but couldn't paste. \(reason) The transcript is on your clipboard.")
+            let reason = error.localizedDescription
+            if (error as? TextInjectionError) == .pastePermissionMissing {
+                // The live permission notice disappears as soon as access is restored.
+                statusMessage = reason
+            } else {
+                setError("\(reason) The transcript is on your clipboard.")
+            }
             recordingOverlay.showError(
                 title: "Couldn't paste the transcript",
                 detail: "\(reason) The transcript is on your clipboard. Press ⌘V to paste it."
@@ -960,58 +965,32 @@ final class AppState {
         statusMessage = message
     }
 
-    // MARK: - Accessibility
+    // MARK: - Automatic paste and optional context
 
-    private func scheduleStartupAccessibilityCheck() {
-        accessibilityStartupTask?.cancel()
-        accessibilityStartupTask = Task { [weak self] in
-            // Trigger prompt only after launch settles, so macOS can register the app properly.
+    private func scheduleStartupPermissionCheck() {
+        Task { [weak self] in
+            // Let macOS register the app before making the one startup request.
             try? await Task.sleep(for: .milliseconds(1_200))
-            self?.runStartupAccessibilityCheckIfNeeded()
-        }
-    }
-
-    private func runStartupAccessibilityCheckIfNeeded() {
-        guard !startupAccessibilityCheckDidRun else { return }
-        startupAccessibilityCheckDidRun = true
-
-        guard !textInjector.hasAccessibilityPermission(promptIfNeeded: false) else { return }
-
-        // Show the system prompt once. After that the popover's notice card says what's missing and links to
-        // System Settings, instead of a prompt at every launch.
-        if !settingsStore.hasShownAccessibilityPrompt {
-            settingsStore.hasShownAccessibilityPrompt = true
-            if textInjector.hasAccessibilityPermission(promptIfNeeded: true) {
-                handleAccessibilityGranted()
-                return
+            guard let self else { return }
+            appControl = .current()
+            if appControl.requestAtStartupIfNeeded(store: settingsStore) {
+                watchPermissionChanges()
             }
         }
-
-        hasAccessibilityPermission = false
-        monitorAccessibilityPermissionUntilGranted()
     }
 
-    private func monitorAccessibilityPermissionUntilGranted() {
-        accessibilityPermissionTask?.cancel()
-        accessibilityPermissionTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                if textInjector.hasAccessibilityPermission(promptIfNeeded: false) {
-                    handleAccessibilityGranted()
-                    return
-                }
+    private func watchPermissionChanges() {
+        permissionRefreshTask?.cancel()
+        permissionRefreshTask = Task { [weak self] in
+            // Refresh while setup is in progress. The panel and Settings also refresh on open,
+            // and the actual paste and context read always perform their own live checks.
+            for _ in 0..<120 {
                 try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                let access = AppControlAccess.current()
+                if appControl != access { appControl = access }
+                if access.paste == .all && access.accessibility == .all { return }
             }
-        }
-    }
-
-    private func handleAccessibilityGranted() {
-        hasAccessibilityPermission = true
-        accessibilityPermissionTask?.cancel()
-
-        if phase == .idle {
-            clearError()
-            statusMessage = "Accessibility enabled."
         }
     }
 
@@ -1038,14 +1017,15 @@ extension AppState {
         case gemini = "popover-gemini"
         case downloading = "popover-downloading"
         case holdOpenAIPermissionMissing = "popover-hold-openai"
+        case limitedAccess = "popover-limited-access"
     }
 
     /// Puts in-memory state into a scenario for snapshots. Nothing is persisted, and `restore` undoes it.
     func debugApply(_ scenario: DebugScenario) -> () -> Void {
         let saved = (phase, model, hotkeyMode, lastTranscript, lastTranscriptDate, liveText, recordingStartedAt,
-                     appleModelDownloadProgress, appleModelDownloadLanguageName, hasAccessibilityPermission, errorMessage)
+                     appleModelDownloadProgress, appleModelDownloadLanguageName, appControl, errorMessage)
         errorMessage = nil
-        hasAccessibilityPermission = true
+        appControl = AppControlAccess(canPostEvents: true, accessibility: .all)
         switch scenario {
         case .gemini:
             model = .gemini
@@ -1069,13 +1049,18 @@ extension AppState {
         case .holdOpenAIPermissionMissing:
             model = .gptTranscribe
             hotkeyMode = .hold
-            hasAccessibilityPermission = false
+            appControl = AppControlAccess(canPostEvents: false, accessibility: .none)
+            lastTranscript = ""
+            lastTranscriptDate = nil
+        case .limitedAccess:
+            model = .appleOnDevice
+            appControl = AppControlAccess(canPostEvents: false, accessibility: .limited)
             lastTranscript = ""
             lastTranscriptDate = nil
         }
         return { [self] in
             (phase, model, hotkeyMode, lastTranscript, lastTranscriptDate, liveText, recordingStartedAt,
-             appleModelDownloadProgress, appleModelDownloadLanguageName, hasAccessibilityPermission, errorMessage) = saved
+             appleModelDownloadProgress, appleModelDownloadLanguageName, appControl, errorMessage) = saved
         }
     }
 }

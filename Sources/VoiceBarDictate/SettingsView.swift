@@ -46,6 +46,7 @@ struct SettingsView: View {
                 learningSection
                 languageSection
                 shortcutSection
+                permissionsSection
                 launchSection
             }
             .formStyle(.grouped)
@@ -189,7 +190,7 @@ struct SettingsView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("Automatic context")
-                footnote("Google receives your dictionary and up to 80 terms from enabled sources across apps. These can include private names. VoiceBar uses Accessibility and takes no screenshots.")
+                footnote("Google receives your dictionary and up to 80 terms from enabled sources in the focused app. These can include private names. VoiceBar takes no screenshots.")
             }
             Toggle("Use text near the cursor", isOn: $draft.geminiPreferences.useField)
             Toggle("Use visible text in the active window", isOn: $draft.geminiPreferences.useWindow)
@@ -211,8 +212,8 @@ struct SettingsView: View {
         } header: {
             Text("Gemini vocabulary")
         } footer: {
-            if !appState.hasAccessibilityPermission && (draft.geminiPreferences.useField || draft.geminiPreferences.useWindow) {
-                footnote("Grant Accessibility below to use automatic context.")
+            if usesContext && appState.appControl.accessibility != .all {
+                footnote("VoiceBar skips automatic context in apps it can’t read. Your dictionary still works. Review access under Permissions below.")
             } else {
                 footnote("Your dictionary is saved on this Mac. You can review the last terms sent here after dictating.")
             }
@@ -292,17 +293,6 @@ struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
-
-            LabeledContent("Accessibility") {
-                if appState.hasAccessibilityPermission {
-                    Label("Granted", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(Theme.accentBright)
-                } else {
-                    Button("Open System Settings…") {
-                        appState.openAccessibilitySettings()
-                    }
-                }
-            }
         } header: {
             Text("Shortcut")
         } footer: {
@@ -311,9 +301,64 @@ struct SettingsView: View {
             } else {
                 footnote("Press Return or keypad Enter to insert. Press Escape to cancel. Use these keys without modifiers.")
             }
-            if !appState.hasAccessibilityPermission {
-                footnote("Enable VoiceBar in Privacy & Security → Accessibility to paste transcripts and use automatic context.")
+        }
+    }
+
+    private var usesContext: Bool {
+        draft.model == .gemini && (draft.geminiPreferences.useField || draft.geminiPreferences.useWindow)
+    }
+
+    private var permissionsSection: some View {
+        let access = appState.appControl
+        let needsSetup = access.paste != .all || (usesContext && access.accessibility != .all)
+        return Section {
+            LabeledContent("Microphone") {
+                if appState.microphoneAccess == .authorized {
+                    grantedLabel
+                } else if appState.isMicrophoneDenied {
+                    Button("Open Microphone Settings…") { appState.openMicrophoneSettings() }
+                } else {
+                    Text("Asked on first dictation").foregroundStyle(.secondary)
+                }
             }
+            LabeledContent("Automatic paste") { accessLabel(access.paste) }
+            if usesContext {
+                LabeledContent("Gemini automatic context") { accessLabel(access.accessibility) }
+            }
+            if needsSetup {
+                Button("Open System Settings…") { appState.openAppControlSettings() }
+            }
+        } header: {
+            Text("Permissions")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if !access.canPostEvents && access.accessibility == .limited {
+                    footnote("Access is limited to selected apps. macOS is blocking ⌘V.")
+                }
+                if needsSetup {
+                    footnote(AppControlSettings.current.instructions)
+                }
+                footnote("VoiceBar records audio during dictation and sends ⌘V to paste. It uses registered shortcuts and doesn’t monitor your typing or mouse movements across apps.")
+                if usesContext {
+                    footnote("For Gemini context, VoiceBar reads only the text sources you selected in the focused app.")
+                }
+            }
+        }
+    }
+
+    private var grantedLabel: some View {
+        Label("Granted", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.accentBright)
+    }
+
+    @ViewBuilder
+    private func accessLabel(_ scope: AppControlAccess.Scope) -> some View {
+        switch scope {
+        case .all:
+            grantedLabel
+        case .limited:
+            Label("Limited to selected apps", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warningAccent)
+        case .none:
+            Label("Unavailable", systemImage: "exclamationmark.triangle").foregroundStyle(Theme.warningAccent)
         }
     }
 

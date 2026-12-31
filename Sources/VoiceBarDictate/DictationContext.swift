@@ -8,16 +8,25 @@ struct DictationContext {
     private var expired: Bool { Task.isCancelled || ContinuousClock.now >= deadline }
 
     @MainActor
-    static func vocabulary(for preferences: GeminiPreferences, pid: pid_t?, hints: VocabularyHints = .init()) async -> GeminiVocabulary {
+    static func vocabulary(
+        for preferences: GeminiPreferences, pid: pid_t?, hints: VocabularyHints = .init(),
+        canRead: @MainActor (pid_t) -> Bool = canReadContext,
+        readTerms: @Sendable (pid_t, GeminiPreferences, VocabularyHints) async -> GeminiVocabulary = read
+    ) async -> GeminiVocabulary {
         guard preferences.useField || preferences.useWindow,
               let pid, pid != ProcessInfo.processInfo.processIdentifier,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return preferences.vocabulary(hints: hints) }
+              canRead(pid) else { return preferences.vocabulary(hints: hints) }
 
-        let terms = await read(pid: pid, preferences: preferences, hints: hints)
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              !IsSecureEventInputEnabled() else { return preferences.vocabulary(hints: hints) }
+        let terms = await readTerms(pid, preferences, hints)
+        guard canRead(pid) else { return preferences.vocabulary(hints: hints) }
         return terms
+    }
+
+    @MainActor
+    private static func canReadContext(from pid: pid_t) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid,
+              !IsSecureEventInputEnabled() else { return false }
+        return AppControlAccess.accessibilityScope().includes(app.bundleIdentifier)
     }
 
     // Keep synchronous cross-process AX calls off the main actor and the audio thread.

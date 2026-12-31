@@ -12,10 +12,8 @@ final class AudioRecorderService {
     private var sink: RecordingSink?
     private var configurationObserver: NSObjectProtocol?
 
-    /// True when the user has refused microphone access (asking again would not show a prompt).
-    var isPermissionDenied: Bool {
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        return status == .denied || status == .restricted
+    var microphoneAccess: AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .audio)
     }
 
     /// The name of the default input device, e.g. "MacBook Pro Microphone".
@@ -24,8 +22,7 @@ final class AudioRecorderService {
     }
 
     func requestPermission() async -> Bool {
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        switch status {
+        switch microphoneAccess {
         case .authorized:
             return true
         case .notDetermined:

@@ -29,7 +29,7 @@
 ## 📋 Requirements
 
 - **macOS 14 or later** and a microphone. Apple On-Device requires **macOS 26 or later**, a supported Mac and a supported language.
-- **Permissions** — Microphone for recording and Accessibility for automatic paste and optional text context.
+- **Permissions** — Microphone for recording and [app control](#automatic-paste-permissions) for automatic paste. Gemini can also read text from the focused app if you enable automatic context.
 - **For cloud transcription** — Internet access and your own API key for the engine you choose. Provider charges may apply.
 
 ## ✨ Choose your engine
@@ -43,11 +43,25 @@
 ## 🚀 Your first dictation
 
 1. [Download the latest DMG](https://github.com/sonu27/voicebar/releases/latest). Open it, drag **VoiceBar.app** into **Applications** and launch it from there.
-2. Allow **Accessibility** when prompted. Look for the waveform in your menu bar.
+2. Click the waveform in the menu bar. If VoiceBar needs permission to paste, choose **Open System Settings** and [enable app control](#automatic-paste-permissions).
 3. Right-click the waveform and open **Settings… → Transcription → Engine**. Choose an engine, enter a key if needed and click **Save**. Apple’s language model downloads automatically.
 4. Click in a text box. Press <kbd>Control</kbd> + <kbd>Option</kbd> + <kbd>Space</kbd>, allow microphone access and speak. Press the shortcut again to finish.
 
 **Only the final text is pasted.** Live previews can change as you speak. Keep the destination field focused until the overlay disappears.
+
+### Automatic paste permissions
+
+VoiceBar sends ⌘V to the focused app. To check access, open **VoiceBar Settings → Permissions**. The name of the pane under **System Settings → Privacy & Security** depends on your Mac.
+
+| macOS | Pane |
+| --- | --- |
+| 27.3 and later | **System & App Protection Override** |
+| 27.0–27.2 | **Device Control and Data Access** |
+| 14–26 | **Accessibility** |
+
+On macOS 27.3 and later, click **+** if VoiceBar is missing. Look under **Recently Requested** or select it from Applications. Allowing control of all apps avoids setting up each destination separately and gives VoiceBar [broad control of your Mac](https://support.apple.com/en-us/149699). With **Choose Apps**, macOS can block automatic paste even when VoiceBar can read text in an approved app.
+
+VoiceBar checks paste and optional Gemini context separately. If it can’t read the focused app, it skips automatic context and keeps your dictionary and approved vocabulary.
 
 <details>
 <summary>Upgrading from v1.1.0 or earlier</summary>
@@ -139,7 +153,7 @@ VoiceBar stores words, counts and review choices locally, with up to 500 pending
 | Problem | Try this |
 | --- | --- |
 | VoiceBar reports a paste failure | Press <kbd>⌘</kbd> + <kbd>V</kbd> to paste the transcript it left on your clipboard. |
-| Automatic paste isn’t working | Check **Settings → Shortcut → Accessibility**. If needed, choose **Open System Settings…** and enable **VoiceBar**. Return to VoiceBar and look for **Granted**. |
+| Automatic paste isn’t working | Check **Settings → Permissions → Automatic paste**. Choose **Open System Settings…** to [review access](#automatic-paste-permissions). If an app ignores ⌘V, choose **Copy** in the VoiceBar panel. |
 | A shortcut label is missing | Another app may have reserved that key. Use the overlay buttons. VoiceBar retries each key on the next dictation. |
 | No microphone activity | Check **System Settings → Sound → Input** and **Privacy & Security → Microphone**. |
 | Shortcut already in use | Record a different combination with Control, Option or Command, or use a function key. |
